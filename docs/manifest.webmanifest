@@ -1,0 +1,12 @@
+{
+  "name": "Decodificador de video",
+  "short_name": "Decodificador",
+  "description": "Reconstruí archivos desde videos de códigos QR, en tu navegador.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f8f7",
+  "theme_color": "#047857",
+  "lang": "es",
+  "icons": [{ "src": "icon.png", "sizes": "256x256", "type": "image/png", "purpose": "any" }]
+}

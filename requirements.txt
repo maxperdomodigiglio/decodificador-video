@@ -1,0 +1,24 @@
+# Decodificador de video — dependencias (todas con binarios precompilados para Windows, macOS y Linux, Python 3.10–3.13)
+
+# Interfaz web local (pestañas Codificar / Decodificar, progreso, cámara del navegador)
+gradio>=5.0
+
+# Matrices y Base45 vectorizado (codificación/decodificación rápida sin bucles Python)
+numpy>=1.24
+
+# Lectura de video/cámara, escalado nítido de los QR, preprocesado (Otsu) y vista previa.
+# Versión "headless": sin ventanas propias, evita choques con Qt/Gradio.
+opencv-python-headless>=4.8
+
+# Lector Y generador de QR en C++ (ZXing). Lee varios QR por fotograma, libera el GIL
+# (lectura multi-hilo real) y genera cada QR en ~4 ms.
+zxing-cpp>=2.2
+
+# Generador de QR en Python puro: respaldo si la versión de zxing-cpp no puede generar
+segno>=1.6
+
+# FFmpeg incluido (binario estático con libx264, NVENC, VP9 y AV1): no hace falta instalarlo aparte
+imageio-ffmpeg>=0.5
+
+# Captura de pantalla rápida (modo "Pantalla en vivo")
+mss>=9.0

@@ -1,0 +1,5 @@
+Bibliotecas de terceros incluidas en esta carpeta:
+
+- zxing-reader.js / zxing_reader.wasm — zxing-wasm 3.1.8 (https://github.com/Sec-ant/zxing-wasm), licencia MIT.
+  Basado en zxing-cpp (https://github.com/zxing-cpp/zxing-cpp), licencia Apache-2.0.
+- sha256.umd.min.js — hash-wasm 4.13.0 (https://github.com/Daninet/hash-wasm), licencia MIT.

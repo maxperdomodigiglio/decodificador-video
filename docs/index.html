@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Decodificador de video · archivos desde videos de códigos QR</title>
+  <meta name="description" content="Reconstruí archivos desde un video de códigos QR (descargado de YouTube, filmado con la cámara o capturado de la pantalla). Todo ocurre en tu navegador, sin subir nada.">
+  <meta name="theme-color" content="#047857">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.png">
+  <link rel="apple-touch-icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Saltar al contenido</a>
+  <header class="top">
+    <div class="wrap">
+      <h1><span aria-hidden="true">📼</span> Decodificador de video</h1>
+      <p class="lead">Reconstruí un archivo desde un <strong>video de códigos QR</strong>: un video descargado de YouTube,
+        la cámara apuntando a otra pantalla o una captura de pantalla. <strong>Todo pasa en tu navegador</strong>:
+        no se sube nada a ningún servidor.</p>
+      <nav aria-label="Enlaces">
+        <a href="https://github.com/maxperdomodigiglio/decodificador-video">Código y app para Pinokio</a>
+        <a href="#ayuda">Cómo se usa</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p id="compat" class="alert" hidden></p>
+
+    <!-- 1. Fuente -->
+    <section class="card" aria-labelledby="h-src">
+      <h2 id="h-src"><span class="step" aria-hidden="true">1</span> Elegí de dónde leer</h2>
+      <div class="tabs" role="tablist" aria-label="Fuente del video">
+        <button role="tab" id="tab-file" aria-controls="panel-file" aria-selected="true">🎞️ Archivo de video</button>
+        <button role="tab" id="tab-cam" aria-controls="panel-cam" aria-selected="false" tabindex="-1">📷 Cámara</button>
+        <button role="tab" id="tab-screen" aria-controls="panel-screen" aria-selected="false" tabindex="-1">🖥️ Pantalla</button>
+      </div>
+
+      <div role="tabpanel" id="panel-file" aria-labelledby="tab-file">
+        <label class="drop" id="drop" for="file-input">
+          <span class="drop-big">Elegí o arrastrá el video (o todas sus partes)</span>
+          <span class="drop-small">MP4, WEBM, MKV… descargados de YouTube o generados por la app</span>
+          <input type="file" id="file-input" accept="video/*,.mkv,.webm,.mp4" multiple>
+        </label>
+        <ul id="file-list" class="files" aria-label="Videos elegidos"></ul>
+        <div class="row">
+          <label class="field">Velocidad de lectura
+            <select id="speed">
+              <option value="0.5">0,5× (más seguro)</option>
+              <option value="1" selected>1× (normal)</option>
+              <option value="2">2× (rápido, PC potente)</option>
+            </select>
+          </label>
+          <label class="field">Resolución de análisis
+            <select id="maxh">
+              <option value="0" selected>Original</option>
+              <option value="1080">Hasta 1080p</option>
+              <option value="720">Hasta 720p</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <button id="btn-read" class="primary" disabled>▶️ Leer video</button>
+          <button id="btn-stop-file" disabled>⏹️ Detener</button>
+        </div>
+      </div>
+
+      <div role="tabpanel" id="panel-cam" aria-labelledby="tab-cam" hidden>
+        <p>Reproducí el video QR en otro dispositivo (en pantalla completa) y apuntale la cámara.
+          Mantenelo quieto y que el QR ocupe buena parte de la imagen.</p>
+        <div class="row">
+          <label class="field">Cámara <select id="cam-select"><option value="">Cámara trasera / predeterminada</option></select></label>
+        </div>
+        <div class="row">
+          <button id="btn-cam" class="primary">▶️ Iniciar cámara</button>
+          <button id="btn-stop-cam" disabled>⏹️ Detener</button>
+        </div>
+      </div>
+
+      <div role="tabpanel" id="panel-screen" aria-labelledby="tab-screen" hidden>
+        <p>Compartí la ventana o la pantalla donde se reproduce el video QR (en computadora).</p>
+        <div class="row">
+          <button id="btn-screen" class="primary">▶️ Capturar pantalla</button>
+          <button id="btn-stop-screen" disabled>⏹️ Detener</button>
+        </div>
+      </div>
+
+      <div class="preview" id="preview-box" hidden>
+        <video id="video" muted playsinline aria-label="Vista previa del video que se está leyendo"></video>
+        <canvas id="overlay" aria-hidden="true"></canvas>
+      </div>
+      <p id="reader-info" class="muted" aria-live="off"></p>
+    </section>
+
+    <!-- 2. Progreso -->
+    <section class="card" aria-labelledby="h-prog">
+      <h2 id="h-prog"><span class="step" aria-hidden="true">2</span> Progreso</h2>
+      <div class="row">
+        <label class="field grow">Recepción
+          <select id="session-select" aria-describedby="session-help"><option value="">(todavía no hay ninguna)</option></select>
+        </label>
+      </div>
+      <p id="session-help" class="muted">Cada archivo queda guardado en este navegador: podés cerrar la página y seguir después.</p>
+
+      <dl class="stats" id="stats">
+        <div><dt>Archivo</dt><dd id="st-name">—</dd></div>
+        <div><dt>Tamaño</dt><dd id="st-size">—</dd></div>
+        <div><dt>Bloques recibidos</dt><dd id="st-blocks">—</dd></div>
+        <div><dt>Faltan</dt><dd id="st-missing">—</dd></div>
+        <div><dt>Se recuperan con paridad</dt><dd id="st-rec">—</dd></div>
+        <div><dt>QR leídos</dt><dd id="st-qr">0</dd></div>
+      </dl>
+      <label for="progress" class="sr-only">Porcentaje de bloques recibidos</label>
+      <progress id="progress" max="100" value="0"></progress>
+      <figure class="map">
+        <canvas id="map" width="800" height="60" role="img" aria-label="Mapa de bloques: todavía no hay datos"></canvas>
+        <figcaption><span class="sw ok"></span> recibido · <span class="sw miss"></span> falta ·
+          <span class="sw rec"></span> recuperado con paridad</figcaption>
+      </figure>
+
+      <div id="missing-box" hidden>
+        <h3>Bloques faltantes</h3>
+        <p>Buscá estos momentos en el video original y volvé a pasarlos (o usá “Re-escanear”).</p>
+        <ul id="missing-list" class="missing"></ul>
+        <div class="row">
+          <button id="btn-rescan" hidden>🔁 Re-escanear solo los faltantes del video cargado</button>
+        </div>
+        <label class="field" for="token">Código para pedir un reenvío parcial (pegalo en la app, en “Reenviar SOLO bloques faltantes”)</label>
+        <div class="row">
+          <textarea id="token" rows="2" readonly></textarea>
+          <button id="btn-copy">📋 Copiar</button>
+        </div>
+      </div>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </section>
+
+    <!-- 3. Resultado -->
+    <section class="card" aria-labelledby="h-res">
+      <h2 id="h-res"><span class="step" aria-hidden="true">3</span> Archivo reconstruido</h2>
+      <div id="result" class="result" hidden>
+        <p id="res-badge" class="badge"></p>
+        <a id="download" class="primary big" download>⬇️ Descargar archivo</a>
+        <p class="mono" id="res-sha"></p>
+      </div>
+      <p id="res-empty" class="muted">Cuando estén todos los bloques, el archivo se arma solo y se verifica con SHA-256.</p>
+      <div class="row">
+        <button id="btn-finalize">🧩 Reconstruir / verificar ahora</button>
+        <button id="btn-delete" class="danger">🗑️ Borrar esta recepción</button>
+      </div>
+    </section>
+
+    <!-- Ayuda -->
+    <section class="card" id="ayuda" aria-labelledby="h-help">
+      <h2 id="h-help">Cómo se usa</h2>
+      <ol>
+        <li>Generá el video QR con la app <a href="https://github.com/maxperdomodigiglio/decodificador-video">Decodificador de video para Pinokio</a> y subilo a YouTube (como “No listado”).</li>
+        <li>En el otro dispositivo, descargalo en la mejor calidad (1080p o 4K) y abrilo acá en <strong>Archivo de video</strong>.
+          Si son varias partes, elegilas todas juntas.</li>
+          <li>Sin descargar: reproducilo en pantalla completa y leelo con la <strong>Cámara</strong> del celular o la compu.</li>
+        <li>Si falta algo, la lista te dice en qué minuto está. Volvé a pasar ese tramo, o copiá el código de reenvío
+          y generá un video cortito solo con esos bloques.</li>
+      </ol>
+      <p class="muted">Navegadores: Chrome, Edge, Firefox y Safari actuales. Los datos se guardan solo en este navegador
+        (almacenamiento privado del sitio); “Borrar esta recepción” los elimina.</p>
+    </section>
+  </main>
+
+  <footer class="wrap foot">
+    <p>Decodificador de video · código abierto · lector QR: ZXing (WebAssembly).</p>
+  </footer>
+
+  <script src="core.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
