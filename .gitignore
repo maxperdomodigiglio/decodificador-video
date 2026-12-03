@@ -16,3 +16,6 @@ sesiones/*
 Thumbs.db
 ENVIRONMENT
 node_modules/
+
+# videos de prueba locales (nunca se suben)
+docs/_test/

@@ -34,6 +34,12 @@ Sin Pinokio también anda: `python -m venv env`, activar, `pip install -r requir
 Está en la carpeta `docs/` y se publica sola con GitHub Pages:
 <https://maxperdomodigiglio.github.io/decodificador-video/>
 
+- **Link de YouTube** (sin descargar nada): pegás el link (o un link por parte) y el video se reproduce
+  dentro de la página, que lo lee capturando su propia pestaña (aceptás “compartir esta pestaña” una vez).
+  La página maneja el reproductor: lo lee a 0,5×, y al final **vuelve sola a los minutos donde faltan
+  bloques** y los relee más lento. Funciona en **Chrome o Edge de computadora** (los celulares no permiten
+  capturar la pantalla: ahí se usa la cámara). El video tiene que ser **No listado o Público** y con
+  «Permitir inserción» activado (viene activado por defecto).
 - **Archivo de video**: elegís el video (o todas sus partes) y lo lee. Si el dispositivo no llega a leer todos
   los fotogramas, el video se pausa o vuelve atrás solo y baja la velocidad: **no se saltea ningún QR**.
 - **Cámara** (celular o webcam) y **Pantalla** (captura de una ventana en la compu).
@@ -116,7 +122,8 @@ automáticamente en 2 videos (YouTube no acepta más de 12 h por video).
 
 1. Subí el MP4 como **No listado**. Esperá a que YouTube termine de procesar **HD / 4K**
    (al principio solo existe la versión SD; en videos largos puede tardar horas).
-2. Descargalo en la mejor calidad con [yt-dlp](https://github.com/yt-dlp/yt-dlp):
+2. **Sin descargar**: abrí el decodificador web en Chrome o Edge y pegá el link en **Link de YouTube**.
+   O, si preferís descargarlo, en la mejor calidad con [yt-dlp](https://github.com/yt-dlp/yt-dlp):
    ```
    yt-dlp -f "bv*[height>=1080][vcodec^=vp9]/bv*[height>=1080]/bv*" -o "%(title)s.%(ext)s" URL_DEL_VIDEO
    ```

@@ -33,12 +33,38 @@
     <section class="card" aria-labelledby="h-src">
       <h2 id="h-src"><span class="step" aria-hidden="true">1</span> Elegí de dónde leer</h2>
       <div class="tabs" role="tablist" aria-label="Fuente del video">
-        <button role="tab" id="tab-file" aria-controls="panel-file" aria-selected="true">🎞️ Archivo de video</button>
+        <button role="tab" id="tab-yt" aria-controls="panel-yt" aria-selected="true">▶️ Link de YouTube</button>
+        <button role="tab" id="tab-file" aria-controls="panel-file" aria-selected="false" tabindex="-1">🎞️ Archivo de video</button>
         <button role="tab" id="tab-cam" aria-controls="panel-cam" aria-selected="false" tabindex="-1">📷 Cámara</button>
         <button role="tab" id="tab-screen" aria-controls="panel-screen" aria-selected="false" tabindex="-1">🖥️ Pantalla</button>
       </div>
 
-      <div role="tabpanel" id="panel-file" aria-labelledby="tab-file">
+      <div role="tabpanel" id="panel-yt" aria-labelledby="tab-yt">
+        <p>Pegá el link del video QR en YouTube y se lee <strong>directo desde YouTube, sin descargarlo</strong>:
+          el video se reproduce acá y la página lo lee capturando su propia pestaña.
+          Si son varias partes, pegá un link por línea, en orden.</p>
+        <label class="field" for="yt-links">Link(s) de YouTube</label>
+        <textarea id="yt-links" rows="2" placeholder="https://youtu.be/…" autocomplete="off" spellcheck="false"></textarea>
+        <div class="row">
+          <label class="field">Velocidad de lectura
+            <select id="yt-speed">
+              <option value="0.25">0,25× (lo más seguro)</option>
+              <option value="0.5" selected>0,5× (recomendado)</option>
+              <option value="1">1× (PC potente)</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <button id="btn-yt" class="primary">▶️ Leer desde YouTube</button>
+          <button id="btn-stop-yt" disabled>⏹️ Detener</button>
+        </div>
+        <p class="muted" id="yt-help">Funciona en <strong>Chrome o Edge de computadora</strong>. Al empezar, el navegador
+          pregunta si querés <strong>compartir esta pestaña</strong>: aceptalo (solo se usa para leer los QR, no se graba
+          ni se envía nada). En el celular no se puede capturar la pantalla: ahí usá la <strong>Cámara</strong>
+          apuntando a otra pantalla donde se reproduzca el video.</p>
+      </div>
+
+      <div role="tabpanel" id="panel-file" aria-labelledby="tab-file" hidden>
         <label class="drop" id="drop" for="file-input">
           <span class="drop-big">Elegí o arrastrá el video (o todas sus partes)</span>
           <span class="drop-small">MP4, WEBM, MKV… descargados de YouTube o generados por la app</span>
@@ -156,8 +182,8 @@
       <h2 id="h-help">Cómo se usa</h2>
       <ol>
         <li>Generá el video QR con la app <a href="https://github.com/maxperdomodigiglio/decodificador-video">Decodificador de video para Pinokio</a> y subilo a YouTube (como “No listado”).</li>
-        <li>En el otro dispositivo, descargalo en la mejor calidad (1080p o 4K) y abrilo acá en <strong>Archivo de video</strong>.
-          Si son varias partes, elegilas todas juntas.</li>
+        <li>En la computadora de destino, pegá el link en <strong>Link de YouTube</strong>: se lee directo, sin descargar nada.
+          También podés descargarlo (1080p o 4K) y abrirlo en <strong>Archivo de video</strong>; si son varias partes, elegilas todas juntas.</li>
           <li>Sin descargar: reproducilo en pantalla completa y leelo con la <strong>Cámara</strong> del celular o la compu.</li>
         <li>Si falta algo, la lista te dice en qué minuto está. Volvé a pasar ese tramo, o copiá el código de reenvío
           y generá un video cortito solo con esos bloques.</li>
@@ -170,6 +196,15 @@
   <footer class="wrap foot">
     <p>Decodificador de video · código abierto · lector QR: ZXing (WebAssembly).</p>
   </footer>
+
+  <div id="yt-stage" class="yt-stage" hidden role="dialog" aria-modal="true" aria-label="Leyendo el video de YouTube">
+    <div id="yt-frame" class="yt-frame"></div>
+    <div class="yt-hud">
+      <span id="yt-hud-text" class="yt-hud-text">Preparando…</span>
+      <button id="btn-yt-stop2">⏹️ Detener</button>
+    </div>
+  </div>
+  <video id="sink" class="sink" muted playsinline aria-hidden="true"></video>
 
   <script src="core.js"></script>
   <script src="app.js"></script>

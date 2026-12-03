@@ -2,14 +2,14 @@
 :root {
   --bg: #f6f8f7; --card: #ffffff; --text: #14201b; --muted: #3f4f48; --line: #d5ddd9;
   --accent: #047857; --accent-hover: #065f46; --accent-text: #ffffff; --accent-soft: #e7f6f0;
-  --ok: #15803d; --miss: #c2410c; --rec: #b45309; --danger: #b91c1c; --focus: #f59e0b;
+  --ok: #15803d; --miss: #c2410c; --rec: #1d4ed8; --danger: #b91c1c; --focus: #f59e0b;
   --radius: 14px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0f1513; --card: #17201c; --text: #e8f0ec; --muted: #b8c7c0; --line: #2d3a35;
     --accent: #10b981; --accent-hover: #34d399; --accent-text: #04130d; --accent-soft: #10322a;
-    --ok: #22c55e; --miss: #fb923c; --rec: #fbbf24; --danger: #f87171;
+    --ok: #22c55e; --miss: #fb923c; --rec: #60a5fa; --danger: #f87171;
   }
 }
 * { box-sizing: border-box; }
@@ -94,3 +94,17 @@ progress { width: 100%; height: 22px; accent-color: var(--accent); }
 .foot { color: var(--muted); padding-bottom: 30px; }
 @media (max-width: 600px) { .card { padding: 14px; } .top h1 { font-size: 1.5rem; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* ---- Modo Link de YouTube: reproductor grande que se captura a sí mismo ---- */
+.yt-stage { position: fixed; inset: 0; z-index: 50; background: #000; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; }
+.yt-stage[hidden] { display: none; }
+.yt-frame { width: min(100vw, calc((100vh - 64px) * 16 / 9)); aspect-ratio: 16 / 9; background: #000; }
+.yt-frame iframe, .yt-frame video { width: 100%; height: 100%; display: block; border: 0; }
+.yt-hud { height: 64px; width: 100%; display: flex; gap: 14px; align-items: center; justify-content: center;
+          color: #fff; padding: 0 16px; font-weight: 600; }
+.yt-hud button { background: #1f2937; color: #fff; border-color: #4b5563; }
+.yt-hud-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body.yt-open { overflow: hidden; }
+/* el video que recibe la captura tiene que estar "en pantalla" para que el navegador entregue cuadros */
+.sink { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; opacity: .01; pointer-events: none; z-index: 60; }

@@ -9,7 +9,8 @@
   const SCENE_THR = 6;      // diferencia media de la miniatura para decir "cambió el QR"
   const MAX_SCENE = 6;      // máximo de fotogramas por escena (videos con QR repetidos)
   const HAS_RVFC = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
-  const video = $("video");
+  const previewVideo = $("video");
+  let video = previewVideo;          // en modo YouTube pasa a ser el "sumidero" de la captura
 
   const S = {
     workers: [], idle: [], offscreen: true, ready: 0, jobId: 0,
@@ -42,7 +43,7 @@
   }
 
   // ------------------------------------------------------------ pestañas accesibles
-  const tabs = ["file", "cam", "screen"];
+  const tabs = ["yt", "file", "cam", "screen"];
   function selectTab(name, focus) {
     for (const t of tabs) {
       const on = t === name;
@@ -206,6 +207,18 @@
         video.pause();
       }
       if (S.mode === "rescan" && S.rescanEnd != null && video.currentTime >= S.rescanEnd) endSegment();
+    } else if (S.mode === "yt") {
+      // Captura del reproductor de YouTube: sin compresión, los cuadros iguales son idénticos → misma lógica de escenas
+      S.frames++;
+      const t = thumb();
+      const d = S.prevThumb && S.prevThumb.length === t.length ? meanDiff(t, S.prevThumb) : 999;
+      S.prevThumb = t;
+      if (!S.scene || d > SCENE_THR || S.scene.frames >= 30) {
+        if (S.scene && !S.scene.done && !S.scene.found && !S.scene.pending && S.scene.tries === 0) S.lost++;
+        S.scene = { id: ++S.sceneId, frames: 0, found: 0, pending: false, done: false, tries: 0 };
+      }
+      S.scene.frames++;
+      if (!S.scene.done && !S.scene.pending && dispatch(S.scene, false)) S.scene.tries++;
     } else {
       S.frames++;
       dispatch(null, true);                  // cámara / pantalla: leer cada vez que haya un lector libre
@@ -221,6 +234,7 @@
   }
 
   function drawOverlay() {
+    if (S.mode === "yt") return;
     const c = $("overlay");
     const r = c.getBoundingClientRect();
     if (!r.width) return;
@@ -247,7 +261,7 @@
   // ------------------------------------------------------------ fuentes
   function resetCounters() {
     S.qr = 0; S.frames = 0; S.t0 = performance.now(); S.scene = null; S.prevThumb = null;
-    S.waiting = null; S.pausedForWorkers = false; S.polys = null; S.gaps = 0;
+    S.waiting = null; S.pausedForWorkers = false; S.polys = null; S.gaps = 0; S.lost = 0;
   }
 
   function useFileUrl(file) {
@@ -298,9 +312,8 @@
     }
   }
 
-  async function rescanMissing(onlyRange) {
-    const sum = S.summary;
-    if (!sum || !sum.meta || sum.meta.subset || !S.files.length) return;
+  /** Tramos del video original (parte, segundo inicial y final) donde están los bloques faltantes. */
+  function missingWindows(sum, onlyRange) {
     const meta = sum.meta;
     const list = onlyRange ? [onlyRange] : sum.ranges || [];
     const wins = [];
@@ -310,7 +323,6 @@
       if (!l0 || !l1) continue;
       wins.push({ part: l0.part, t0: Math.max(0, l0.t - 0.7), t1: l1.t + 0.9 });
     }
-    // unir ventanas que se pisan
     wins.sort((x, y) => x.part - y.part || x.t0 - y.t0);
     const merged = [];
     for (const w of wins) {
@@ -318,6 +330,13 @@
       if (last && last.part === w.part && w.t0 <= last.t1 + 0.5) last.t1 = Math.max(last.t1, w.t1);
       else merged.push({ ...w });
     }
+    return merged;
+  }
+
+  async function rescanMissing(onlyRange) {
+    const sum = S.summary;
+    if (!sum || !sum.meta || sum.meta.subset || !S.files.length) return;
+    const merged = missingWindows(sum, onlyRange);
     const files = [...S.files];
     S.maxH = parseInt($("maxh").value, 10) || 0;
     S.mode = "rescan"; S.running = true;
@@ -389,6 +408,7 @@
     S.waiting = null;
     try { video.pause(); } catch (e) {}
     if (S.stream) { S.stream.getTracks().forEach((t) => t.stop()); S.stream = null; video.srcObject = null; }
+    if (Y.adapter || !$("yt-stage").hidden) closeYouTube();
     endSegment();
     store.postMessage({ type: "flush" });
     updateButtons();
@@ -402,6 +422,287 @@
         devs.map((d, i) => `<option value="${d.deviceId}">${d.label || "Cámara " + (i + 1)}</option>`).join("");
       sel.value = cur;
     } catch (e) {}
+  }
+
+
+  // ------------------------------------------------------------ Link de YouTube (sin descargar)
+  // Un navegador no puede leer los bytes de un video de YouTube (lo impide la seguridad del sitio).
+  // Lo que sí puede: reproducirlo insertado en esta página y capturar su propia pestaña, recortada
+  // al reproductor (Chrome/Edge). La página controla el reproductor: velocidad, saltos y re-lecturas.
+  const PRUEBA = new URLSearchParams(location.search).get("prueba");   // pruebas automáticas: videos locales
+  const Y = { ids: [], part: 0, adapter: null, apiP: null, t: 0, d: 0, cropped: false };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function parseYouTubeIds(text) {
+    const out = [];
+    for (const raw of String(text).split(/[\s,]+/)) {
+      const s = raw.trim();
+      if (!s) continue;
+      if (/^[A-Za-z0-9_-]{11}$/.test(s)) { out.push(s); continue; }
+      try {
+        const u = new URL(/^https?:/i.test(s) ? s : "https://" + s);
+        const host = u.hostname.replace(/^(www|m|music)\./, "");
+        let id = null;
+        if (host === "youtu.be") id = u.pathname.split("/")[1];
+        else if (/(^|\.)youtube(-nocookie)?\.com$/.test(host)) {
+          id = u.searchParams.get("v");
+          if (!id) { const m = u.pathname.match(/\/(?:embed|shorts|live|v)\/([A-Za-z0-9_-]{11})/); if (m) id = m[1]; }
+        }
+        if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) out.push(id);
+      } catch (e) {}
+    }
+    return out;
+  }
+
+  function loadYTApi() {
+    if (window.YT && window.YT.Player) return Promise.resolve();
+    if (!Y.apiP) {
+      Y.apiP = new Promise((res, rej) => {
+        const prev = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = () => { try { if (prev) prev(); } catch (e) {} res(); };
+        const sc = document.createElement("script");
+        sc.src = "https://www.youtube.com/iframe_api";
+        sc.async = true;
+        sc.onerror = () => { Y.apiP = null; rej(new Error("No pude cargar el reproductor de YouTube (¿sin conexión o bloqueado por una extensión?).")); };
+        document.head.appendChild(sc);
+      });
+    }
+    return Y.apiP;
+  }
+
+  const YT_ERR = {
+    2: "El link no es válido.",
+    5: "El reproductor de YouTube falló. Probá recargar la página.",
+    100: "El video no existe o es privado. Subilo como «No listado» (los privados no se pueden reproducir fuera de YouTube).",
+    101: "El dueño del video no permite reproducirlo fuera de YouTube: activá «Permitir inserción» en YouTube Studio.",
+    150: "El dueño del video no permite reproducirlo fuera de YouTube: activá «Permitir inserción» en YouTube Studio.",
+    153: "YouTube rechazó el reproductor insertado. Abrí la página desde su dirección https (no como archivo local).",
+  };
+
+  class YouTubeAdapter {
+    constructor(host) { this.host = host; this.p = null; this.state = -1; this.onErr = null; this.waiters = []; }
+    emit(st) { this.state = st; this.waiters = this.waiters.filter((w) => !w(st)); }
+    waitState(pred, ms) {
+      return new Promise((res) => {
+        const timer = setTimeout(() => res(false), ms);
+        this.waiters.push((st) => { if (pred(st)) { clearTimeout(timer); res(true); return true; } return false; });
+      });
+    }
+    async load(id) {
+      await loadYTApi();
+      if (this.p) { this.p.cueVideoById({ videoId: id }); await this.waitState((st) => st === 5, 10000); return; }
+      await new Promise((res, rej) => {
+        const div = document.createElement("div");
+        this.host.replaceChildren(div);
+        this.p = new window.YT.Player(div, {
+          videoId: id, host: "https://www.youtube-nocookie.com", width: "100%", height: "100%",
+          // sin controles ni carteles encima del video (taparían los QR); calidad alta pedida
+          playerVars: { autoplay: 0, controls: 0, disablekb: 1, fs: 0, rel: 0, playsinline: 1, iv_load_policy: 3,
+                        modestbranding: 1, cc_load_policy: 0, origin: location.origin, vq: "hd1080" },
+          events: {
+            onReady: () => { try { this.p.mute(); } catch (e) {} res(); },
+            onStateChange: (e) => this.emit(e.data),
+            onError: (e) => {
+              const msg = YT_ERR[e.data] || `Error ${e.data} del reproductor de YouTube.`;
+              if (this.onErr) this.onErr(msg);
+              rej(new Error(msg));
+            },
+          },
+        });
+      });
+    }
+    play() { this.p.playVideo(); }
+    pause() { this.p.pauseVideo(); }
+    seek(t) { this.p.seekTo(t, true); }
+    setRate(r) { this.p.setPlaybackRate(r); }
+    time() { return (this.p && this.p.getCurrentTime()) || 0; }
+    duration() { return (this.p && this.p.getDuration()) || 0; }
+    playing() { return this.state === 1; }
+    ended() { return this.state === 0; }
+    destroy() { try { this.p.destroy(); } catch (e) {} this.p = null; this.host.replaceChildren(); }
+  }
+
+  class LocalAdapter {      // solo pruebas: ?prueba=parte1.mp4|parte2.mp4 (misma interfaz que YouTube)
+    constructor(host, urls) { this.host = host; this.urls = urls; this.v = null; }
+    async load(id) {
+      if (!this.v) {
+        this.v = document.createElement("video");
+        this.v.muted = true; this.v.playsInline = true;
+        this.host.replaceChildren(this.v);
+      }
+      this.v.src = this.urls[Number(id)];
+      await waitEvent(this.v, "loadeddata");
+    }
+    play() { this.v.play().catch(() => {}); }
+    pause() { this.v.pause(); }
+    seek(t) { this.v.currentTime = t; }
+    setRate(r) { this.v.playbackRate = r; }
+    time() { return this.v ? this.v.currentTime : 0; }
+    duration() { return (this.v && this.v.duration) || 0; }
+    playing() { return this.v && !this.v.paused && !this.v.ended; }
+    ended() { return this.v && this.v.ended; }
+    stream() { return this.v.captureStream(30); }
+    destroy() { this.host.replaceChildren(); this.v = null; }
+  }
+
+  function openYouTube() {
+    $("yt-stage").hidden = false;
+    document.body.classList.add("yt-open");
+    $("yt-hud-text").textContent = "Preparando el reproductor…";
+    $("btn-yt-stop2").focus();
+  }
+  function closeYouTube() {
+    if (Y.adapter) { try { Y.adapter.pause(); } catch (e) {} Y.adapter.destroy(); Y.adapter = null; }
+    $("yt-stage").hidden = true;
+    document.body.classList.remove("yt-open");
+    const sink = $("sink");
+    sink.srcObject = null;
+    video = previewVideo;
+  }
+  function attachSink(stream) {
+    const sink = $("sink");
+    sink.srcObject = stream;
+    sink.play().catch(() => {});
+    video = sink;
+  }
+
+  async function ytLoad(i) {
+    await Y.adapter.load(Y.ids[i]);
+    Y.part = i;
+    if (PRUEBA) { const st = Y.adapter.stream(); S.stream = st; attachSink(st); }
+    S.prevThumb = null; S.scene = null;
+  }
+
+  /** Reproduce [t0, t1) a la velocidad pedida y espera a que termine (o a que se detenga la lectura). */
+  async function ytPlaySegment(t0, t1, rate) {
+    const a = Y.adapter;
+    a.setRate(rate);
+    a.seek(Math.max(0, t0));
+    S.prevThumb = null; S.scene = null;
+    a.play();
+    let started = false, lastT = -1, still = 0;
+    const t00 = performance.now();
+    while (S.running && Y.adapter === a) {
+      await sleep(120);
+      if (!S.running || Y.adapter !== a) break;
+      const t = a.time(), d = a.duration();
+      Y.t = t; Y.d = d;
+      if (!started) {
+        if (a.playing() || t > t0 + 0.05) started = true;
+        else if (performance.now() - t00 > 20000) { setStatus("El video de YouTube no arranca (¿conexión lenta?). Probá de nuevo."); break; }
+        else continue;
+      }
+      if (a.ended() || (d && t >= d - 0.05)) break;
+      if (t1 !== Infinity && t >= t1) break;
+      still = Math.abs(t - lastT) < 0.001 ? still + 1 : 0;     // cargando: esperar, pero no para siempre
+      lastT = t;
+      if (still > 250) { setStatus("YouTube dejó de avanzar (¿se cortó la conexión?)."); break; }
+      if (still > 8 && !a.playing() && !a.ended()) a.play();
+    }
+    try { a.pause(); } catch (e) {}
+  }
+
+  /** Espera a que terminen los lectores y llegue el estado actualizado del almacenamiento. */
+  async function settle() {
+    for (let i = 0; i < 100 && S.idle.length < S.workers.length; i++) await sleep(50);
+    const next = new Promise((res) => { pendingStatus.push(res); setTimeout(res, 2500); });
+    if (S.current) store.postMessage({ type: "select", fid: S.current });
+    await next;
+  }
+  const pendingStatus = [];
+
+  /** opts.range: re-leer solo ese tramo · opts.rescan: re-leer todo lo que falte (sin pasada completa) */
+  async function startYouTube(opts) {
+    opts = opts || {};
+    const fresh = !opts.range && !opts.rescan;
+    const ids = PRUEBA ? PRUEBA.split("|").map((_, i) => String(i)) : (fresh ? parseYouTubeIds($("yt-links").value) : Y.ids);
+    if (!ids.length) {
+      setStatus("Pegá un link de YouTube válido (youtu.be/… o youtube.com/watch?v=…).");
+      $("yt-links").focus();
+      return;
+    }
+    if (!PRUEBA && !(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)) {
+      setStatus("Este navegador no permite capturar la pestaña (en el celular no se puede). Usá Chrome o Edge en una computadora, o la Cámara.");
+      return;
+    }
+    if (S.running) return;
+    Y.ids = ids;
+    openYouTube();
+    let stream = null;
+    try {
+      if (!PRUEBA) {
+        // primero, mientras dura el permiso del clic: pedir compartir ESTA pestaña
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { displaySurface: "browser", frameRate: { ideal: 30, max: 30 } }, audio: false,
+          preferCurrentTab: true, selfBrowserSurface: "include", surfaceSwitching: "exclude", monitorTypeSurfaces: "exclude",
+        });
+      }
+      Y.adapter = PRUEBA ? new LocalAdapter($("yt-frame"), PRUEBA.split("|")) : new YouTubeAdapter($("yt-frame"));
+      Y.adapter.onErr = (msg) => setStatus(msg);
+      const first = opts.range ? Math.max(0, (missingWindows(S.summary, opts.range)[0] || { part: 1 }).part - 1) : 0;
+      if (stream) {
+        S.stream = stream;
+        const tr = stream.getVideoTracks()[0];
+        tr.addEventListener("ended", () => {
+          if (S.mode === "yt" && S.running) { stopAll(); setStatus("Se dejó de compartir la pestaña: lectura detenida (lo leído quedó guardado)."); }
+        });
+        await Y.adapter.load(ids[first]);
+        Y.part = first;
+        Y.cropped = false;
+        if (window.CropTarget && tr.cropTo) {     // recortar la captura al reproductor (Chrome/Edge)
+          try { await tr.cropTo(await CropTarget.fromElement($("yt-frame"))); Y.cropped = true; } catch (e) {}
+        }
+        attachSink(stream);
+      } else {
+        await ytLoad(first);
+      }
+    } catch (e) {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      S.stream = null;
+      closeYouTube();
+      setStatus(e && e.name === "NotAllowedError" ? "Hace falta aceptar «compartir esta pestaña» para poder leer el video." :
+        (e && e.message) || String(e));
+      return;
+    }
+    S.maxH = 0; S.mode = "yt"; S.running = true;
+    resetCounters();
+    updateButtons();
+    scheduleFrame();
+    const rate = parseFloat($("yt-speed").value) || 0.5;
+
+    if (fresh) {                                       // 1) pasada completa, parte por parte
+      for (let i = 0; i < ids.length && S.running; i++) {
+        if (i !== Y.part) await ytLoad(i);
+        setStatus(`Leyendo desde YouTube: parte ${i + 1} de ${ids.length}…`);
+        await ytPlaySegment(0, Infinity, rate);
+      }
+    }
+    // 2) re-lectura automática de los tramos que falten, más lento (hasta 3 rondas)
+    for (let round = 0; round < (opts.range ? 1 : 3) && S.running; round++) {
+      await settle();
+      const sum = S.summary;
+      if (!sum || sum.done || !sum.needCount || !sum.meta || sum.meta.subset) break;
+      const wins = missingWindows(sum, opts.range || null);
+      if (!wins.length) break;
+      const before = sum.got;
+      for (const w of wins) {
+        if (!S.running) break;
+        if (w.part - 1 >= ids.length) continue;
+        if (w.part - 1 !== Y.part) await ytLoad(w.part - 1);
+        setStatus(`Re-leyendo bloques faltantes: parte ${w.part}, ${DV.humanTime(w.t0)}–${DV.humanTime(w.t1)}…`);
+        await ytPlaySegment(w.t0, w.t1, 0.25);
+      }
+      await settle();
+      if (!S.summary || S.summary.got === before) break;      // ya no avanza: no insistir
+    }
+    if (!S.running) return;                                  // se completó o se detuvo antes
+    await settle();
+    stopAll();
+    store.postMessage({ type: "finalize" });
+    const sum = S.summary;
+    if (sum && !sum.done && sum.needCount)
+      setStatus(`Terminó la lectura desde YouTube. Faltan ${fmt(sum.needCount)} bloques: abajo está el minuto de cada uno y el código de reenvío.`);
+    else setStatus("Lectura desde YouTube terminada.");
   }
 
   // ------------------------------------------------------------ archivos elegidos
@@ -422,7 +723,7 @@
   const store = new Worker("worker-store.js");
   store.onmessage = (ev) => {
     const m = ev.data;
-    if (m.type === "status") renderStatus(m);
+    if (m.type === "status") { renderStatus(m); while (pendingStatus.length) pendingStatus.shift()(); }
     else if (m.type === "file") onFile(m);
     else if (m.type === "log") setStatus(m.msg);
   };
@@ -458,6 +759,7 @@
       S.downloadFid = sum.fid;
       store.postMessage({ type: "download", fid: sum.fid });
     }
+    if (sum.done && S.running && S.mode === "yt") { stopAll(); setStatus("¡Completo! Se terminó de leer desde YouTube."); }
     if (sum.done && S.running && S.mode !== "cam" && S.mode !== "screen") { stopAll(); }
     if (sum.done && S.running && (S.mode === "cam" || S.mode === "screen")) { stopAll(); setStatus("¡Completo! Captura detenida."); }
     if (sum.message && !sum.done && sum.verified === false) setStatus(sum.message);
@@ -514,7 +816,7 @@
       return;
     }
     box.hidden = false;
-    const canSeek = S.files.length && sum.meta && !sum.meta.subset;
+    const canSeek = (S.files.length || Y.ids.length) && sum.meta && !sum.meta.subset;
     $("missing-list").innerHTML = (sum.ranges || []).map((r) => {
       const a = parseInt(r, 10);
       const loc = DV.blockLocation(sum.meta, a);
@@ -559,6 +861,8 @@
     $("btn-screen").disabled = !ready || S.running || !(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
     $("btn-stop-screen").disabled = !(S.running && S.mode === "screen");
     $("btn-rescan").disabled = S.running;
+    $("btn-yt").disabled = !ready || S.running;
+    $("btn-stop-yt").disabled = !(S.running && S.mode === "yt");
   }
 
   $("btn-read").addEventListener("click", readFiles);
@@ -567,11 +871,18 @@
   $("btn-stop-cam").addEventListener("click", () => { stopAll(); setStatus("Cámara detenida."); });
   $("btn-screen").addEventListener("click", () => startStream("screen"));
   $("btn-stop-screen").addEventListener("click", () => { stopAll(); setStatus("Captura detenida."); });
-  $("btn-rescan").addEventListener("click", () => rescanMissing(null));
+  $("btn-rescan").addEventListener("click", () => (S.files.length ? rescanMissing(null) : startYouTube({ rescan: true })));
   $("missing-list").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-range]");
-    if (b && !S.running) rescanMissing(b.dataset.range);
+    if (!b || S.running) return;
+    if (S.files.length) rescanMissing(b.dataset.range);
+    else startYouTube({ range: b.dataset.range });
   });
+  $("btn-yt").addEventListener("click", () => startYouTube());
+  const stopYT = () => { if (S.running && S.mode === "yt") { stopAll(); setStatus("Lectura desde YouTube detenida (lo leído quedó guardado)."); } };
+  $("btn-stop-yt").addEventListener("click", stopYT);
+  $("btn-yt-stop2").addEventListener("click", () => { stopYT(); closeYouTube(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("yt-stage").hidden) { stopYT(); closeYouTube(); } });
   $("btn-finalize").addEventListener("click", () => { setStatus("Reconstruyendo…"); store.postMessage({ type: "finalize" }); });
   $("btn-delete").addEventListener("click", () => {
     if (!S.current) return;
@@ -593,11 +904,18 @@
   setInterval(() => {
     if (!S.running) return;
     const el = (performance.now() - S.t0) / 1000;
-    const src = S.mode === "file" ? `video ${S.fileIdx + 1}/${S.files.length} · ${DV.humanTime(video.currentTime)}` :
+    const src = S.mode === "yt" ? `YouTube · parte ${Y.part + 1}/${Y.ids.length} · ${DV.humanTime(Y.t)}` :
+      S.mode === "file" ? `video ${S.fileIdx + 1}/${S.files.length} · ${DV.humanTime(video.currentTime)}` :
       S.mode === "rescan" ? "re-escaneo" : S.mode === "cam" ? "cámara" : "pantalla";
     const spd = S.mode === "file" || S.mode === "rescan" ? ` · velocidad ${S.rate.toFixed(2)}×` : "";
     $("reader-info").textContent = `Leyendo ${src} · ${fmt(S.frames)} fotogramas · ${(S.qr / Math.max(el, 0.001)).toFixed(1)} QR/s · ${S.workers.length} lectores${spd}`;
     $("st-qr").textContent = fmt(S.qr);
+    if (S.mode === "yt") {
+      const sum = S.summary;
+      $("yt-hud-text").textContent = `Parte ${Y.part + 1}/${Y.ids.length} · ${DV.humanTime(Y.t)} / ${DV.humanTime(Y.d)}` +
+        (sum && sum.total ? ` · ${fmt(sum.got)}/${fmt(sum.total)} bloques` : "") + ` · ${(S.qr / Math.max(el, 0.001)).toFixed(1)} QR/s` +
+        " · Esc para detener";
+    }
   }, 500);
 
   // ------------------------------------------------------------ inicio
@@ -611,4 +929,6 @@
   renderEmpty();
   // para pruebas automáticas
   window.__dv = S;
+  window.__dvY = Y;
+  window.__dvParse = parseYouTubeIds;
 })();
