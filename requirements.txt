@@ -22,3 +22,6 @@ imageio-ffmpeg>=0.5
 
 # Captura de pantalla rápida (modo "Pantalla en vivo")
 mss>=9.0
+
+# Regulador de intensidad: temperatura y uso de la placa NVIDIA (si falta, usa nvidia-smi del driver)
+nvidia-ml-py

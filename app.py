@@ -64,6 +64,8 @@ try:
 except Exception:  # pragma: no cover
     zxingcpp = None
 
+from regulador import Regulador  # frena si la placa o el procesador se acercan al límite (que la PC no se apague)
+
 try:
     import segno  # generador de QR en Python puro (respaldo)
 except Exception:  # pragma: no cover
@@ -909,6 +911,7 @@ def encode_file(src_path, s: EncodeSettings, subset_spec=""):
     t_enc = time.time()
     ex = ProcessPoolExecutor(max_workers=max(1, min(int(s.workers), 61)))   # Windows: máx. 61
     pending = deque()
+    reg = Regulador()
 
     def consume_one():
         nonlocal done_data, frames_out, preview_path
@@ -929,7 +932,7 @@ def encode_file(src_path, s: EncodeSettings, subset_spec=""):
         return (info + f"\n\n⏳ **Paso 2/2 · Generando video…** {frac * 100:.1f} %  \n"
                 f"Bloques: {done_data:,}/{n_data_total:,} · Fotogramas únicos: {frames_out:,}/{plan.distinct_frames:,} · "
                 f"{frames_out / max(el, 1e-6):.1f} fps de render · transcurrido {human_time(el)} · "
-                f"restante ≈ {human_time(eta)}")
+                f"restante ≈ {human_time(eta)}" + (f"  \n🌡 {reg.texto()}" if reg.texto() else ""))
 
     try:
         with open(src_path, "rb") as fh:
@@ -939,6 +942,7 @@ def encode_file(src_path, s: EncodeSettings, subset_spec=""):
                 pending.append((ex.submit(_worker_build, items, s.ecc, plan.version, "Q"), nd))
                 while len(pending) >= window:
                     consume_one()
+                reg.paso()
                 if time.time() - last[0] > 0.7:
                     last[0] = time.time()
                     yield status(), [], preview_path
@@ -946,6 +950,7 @@ def encode_file(src_path, s: EncodeSettings, subset_spec=""):
                 if ENC_CANCEL.is_set():
                     raise InterruptedError
                 consume_one()
+                reg.paso()
         writer.close()
     except InterruptedError:
         writer.kill()
@@ -1517,6 +1522,7 @@ def decode_videos(paths, max_h=None, workers=None):
     mgr = MANAGER
     workers = max(1, int(workers or CPU))
     window = workers + 2
+    reg = Regulador()
     for vi, path in enumerate(paths, 1):
         (W, H, fps, dur), frames = iter_video_frames(path, max_h)
         est_frames = int(dur * fps) or 1
@@ -1560,13 +1566,14 @@ def decode_videos(paths, max_h=None, workers=None):
                 prev = thumb
                 while len(pending) >= window:
                     consume(pending.popleft())
+                reg.paso()
                 if time.time() - last_y > 0.8:
                     last_y = time.time()
                     el = time.time() - t0
                     yield (f"🎞️ **Video {vi}/{len(paths)}:** `{os.path.basename(str(path))}` ({W}x{H}, {fps:.0f} fps)  \n"
                            f"Fotogramas: {nf:,}/{est_frames:,} ({100 * nf / est_frames:.1f} %) · "
                            f"{nf / max(el, 1e-6):.0f} fps de análisis · QR leídos: {qr_ok:,} · "
-                           f"bloques nuevos: {new_blocks:,}")
+                           f"bloques nuevos: {new_blocks:,}" + (f"  \n🌡 {reg.texto()}" if reg.texto() else ""))
             if scene and not DEC_CANCEL.is_set():
                 submit(scene)
             while pending:
