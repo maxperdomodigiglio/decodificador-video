@@ -1,6 +1,11 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/maxperdomodigiglio/decodificador-video/contador/tablero-oscuro.svg?v=202612061401">
+  <img alt="Tablero del contador" src="https://raw.githubusercontent.com/maxperdomodigiglio/decodificador-video/contador/tablero-claro.svg?v=202612061401" width="600">
+</picture>
+
 # Contador — maxperdomodigiglio/decodificador-video
 
-Actualizado: 06/12/2026 03:57 (hora Argentina)
+Actualizado: 06/12/2026 14:01 (hora Argentina)
 
 ## Instalaciones y descargas
 
