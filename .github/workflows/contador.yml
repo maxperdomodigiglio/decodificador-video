@@ -8,17 +8,19 @@ name: Contador
 
 on:
   schedule:
-    - cron: "41 */3 * * *"  # cada 3 horas
+    - cron: "41 */3 * * *"  # cada 3 horas (GitHub a veces lo demora o lo saltea)
   workflow_dispatch:         # botón "Run workflow" para correrlo cuando quieras
   push:
-    branches: [main]
-    paths: [".github/workflows/contador.yml"]
+    branches: [main]         # cada vez que se sube un cambio a la app
+  release:
+    types: [published]       # cada vez que sale una versión nueva
 
 permissions:
   contents: write
 
 concurrency:
   group: contador
+  cancel-in-progress: false
 
 jobs:
   contar:
@@ -433,7 +435,7 @@ jobs:
                   xx = x0 if i == 0 else (x1 if i == 29 else xx)
                   o.append(f'<text x="{xx:.1f}" y="{base + 28}" text-anchor="{anc}" font-size="17" fill="{c["sub"]}">{d}</text>')
               y = base + 66
-              o.append(f'<text x="{P}" y="{y}" font-size="17" fill="{c["sub"]}">Actualizado {ahora.strftime("%d/%m/%Y %H:%M")} (Argentina). Se revisa cada 3 horas.</text>')
+              o.append(f'<text x="{P}" y="{y}" font-size="17" fill="{c["sub"]}">Actualizado {ahora.strftime("%d/%m/%Y %H:%M")} (hora Argentina)</text>')
               H = y + 26
               return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{font}">'
                       f'<rect width="{W}" height="{H}" rx="16" fill="{c["fondo"]}"/>' + "".join(o) + "</svg>\n")
@@ -481,17 +483,14 @@ jobs:
           tablero = ["<picture>",
                      f'  <source media="(prefers-color-scheme: dark)" srcset="{crudo}/tablero-oscuro.svg?v={v}">',
                      f'  <img alt="Tablero del contador" src="{crudo}/tablero-claro.svg?v={v}" width="600">',
-                     "</picture>", ""]
+                     "</picture>", "",
+                     f"**[Actualizar ahora](https://github.com/{REPO}/actions/workflows/contador.yml)** → botón *Run workflow* → *Run workflow*. "
+                     "También se actualiza solo con cada cambio que subís a la app.", ""]
           readme = "\n".join(tablero + L + ([""] + ["## Avisos", ""] + [f"- {a}" for a in avisos] if avisos else [])) + "\n"
-          # Guarda si cambió algún número o si es la primera revisión del día
-          mismo_dia = ahora.strftime("%d/%m/%Y") in viejos["README.md"] and "tablero-claro.svg" in viejos["README.md"]
-          if all(csvs[n] == viejos[n] for n in csvs) and mismo_dia:
-              print("Sin novedades desde la última revisión de hoy: no guardo nada.")
-          else:
-              error = guardar({"README.md": readme, "tablero-claro.svg": svg("claro"), "tablero-oscuro.svg": svg("oscuro"), **csvs},
-                              f"contador {hoy}")
-              if error:
-                  avisos.append("Historial: " + error + ".")
+          error = guardar({"README.md": readme, "tablero-claro.svg": svg("claro"), "tablero-oscuro.svg": svg("oscuro"), **csvs},
+                          f"contador {hoy}")
+          if error:
+              avisos.append("Historial: " + error + ".")
 
           if avisos:
               L += ["", "## Avisos", ""] + [f"- {a}" for a in avisos]
