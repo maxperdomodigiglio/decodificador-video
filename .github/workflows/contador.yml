@@ -1,14 +1,14 @@
 # Contador de instalaciones, descargas y visitas.
 # No crea páginas ni cambia links: usa una release técnica llamada "contador"
 # y guarda el historial en una rama aparte llamada "contador".
-# Para ver los números: pestaña Actions -> Contador -> última ejecución,
-# o cambiá a la rama "contador" en la página del repo.
+# Para ver los números: cambiá a la rama "contador" en la página del repo (ahí está el tablero),
+# o pestaña Actions -> Contador -> última ejecución.
 
 name: Contador
 
 on:
   schedule:
-    - cron: "41 10 * * *"   # todos los días a las 07:41 de Argentina
+    - cron: "41 */3 * * *"  # cada 3 horas
   workflow_dispatch:         # botón "Run workflow" para correrlo cuando quieras
   push:
     branches: [main]
@@ -31,12 +31,14 @@ jobs:
           TRAFICO_TOKEN: ${{ secrets.TRAFICO_TOKEN }}
           REPO: ${{ github.repository }}
           CONTADORES: "instalaciones-pinokio"
+          APPS: "decodificador-video=Decodificador de video"
         shell: python3 {0}
         run: |
           import base64, csv, datetime, io, json, os, sys, urllib.error, urllib.request
 
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["REPO"]
+          DUENO = REPO.split("/")[0]
           TOKEN = os.environ["GH_TOKEN"]
           TRAFICO = (os.environ.get("TRAFICO_TOKEN") or "").strip()
           CONTADORES = (os.environ.get("CONTADORES") or "instalaciones-pinokio").split()
@@ -47,6 +49,21 @@ jobs:
               "descarga-windows": "Descargas para Windows (botón de la página)",
               "descarga-mac": "Descargas para Mac (botón de la página)",
           }
+          CORTOS = {
+              "instalaciones-pinokio": "Instalado con Pinokio",
+              "descarga-windows": "Bajado de la web · Windows",
+              "descarga-mac": "Bajado de la web · Mac",
+              "releases": "Bajado de GitHub Releases",
+          }
+          # APPS: "repo=Nombre; otro-repo=Otro nombre" (el primero es este repo)
+          APPS = []
+          for parte in (os.environ.get("APPS") or "").split(";"):
+              if "=" in parte:
+                  r, n = parte.split("=", 1)
+                  r = r.strip()
+                  APPS.append((r if "/" in r else f"{DUENO}/{r}", n.strip()))
+          if not APPS or APPS[0][0] != REPO:
+              APPS.insert(0, (REPO, REPO.split("/")[1]))
           AR = datetime.timezone(datetime.timedelta(hours=-3))
           ahora = datetime.datetime.now(AR)
           hoy = ahora.strftime("%Y-%m-%d")
@@ -58,10 +75,11 @@ jobs:
                   url = API + url
               h = {
                   "Accept": "application/vnd.github+json",
-                  "Authorization": "Bearer " + (token or TOKEN),
                   "X-GitHub-Api-Version": "2022-11-28",
                   "User-Agent": "contador",
               }
+              if token != "":
+                  h["Authorization"] = "Bearer " + (token or TOKEN)
               cuerpo = None
               if datos is not None:
                   cuerpo = json.dumps(datos).encode("utf-8")
@@ -82,6 +100,13 @@ jobs:
                       return e.code, None
               except urllib.error.URLError as e:
                   return 0, {"message": str(e)}
+
+
+          def leer_publico(url):
+              s, d = gh("GET", url)
+              if s in (401, 403):
+                  s, d = gh("GET", url, token="")
+              return s, d
 
 
           # 1) La release técnica "contador" con un archivito por cada cosa que se cuenta
@@ -114,10 +139,10 @@ jobs:
               return True
 
 
-          def todas_las_releases():
+          def todas_las_releases(repo):
               out, p = [], 1
               while True:
-                  s, d = gh("GET", f"/repos/{REPO}/releases?per_page=100&page={p}")
+                  s, d = leer_publico(f"/repos/{repo}/releases?per_page=100&page={p}")
                   if s != 200 or not d:
                       break
                   out += d
@@ -127,8 +152,21 @@ jobs:
               return out
 
 
-          def leer(ruta):
-              s, d = gh("GET", f"/repos/{REPO}/contents/{ruta}?ref={RAMA}")
+          def conteos(repo):
+              """{cosa: total}: los contadores de la release 'contador' y cada archivo de las demás releases."""
+              out = {}
+              for r in todas_las_releases(repo):
+                  for a in r.get("assets", []):
+                      if r.get("tag_name") == TAG:
+                          if a["name"].endswith(".txt"):
+                              out[a["name"][:-4]] = a.get("download_count", 0)
+                      elif not r.get("draft"):
+                          out[f"release {r.get('tag_name')}/{a['name']}"] = a.get("download_count", 0)
+              return out
+
+
+          def leer(ruta, repo=REPO):
+              s, d = leer_publico(f"/repos/{repo}/contents/{ruta}?ref={RAMA}")
               if s == 200 and isinstance(d, dict) and d.get("content"):
                   return base64.b64decode(d["content"]).decode("utf-8")
               return ""
@@ -187,17 +225,9 @@ jobs:
 
 
           contador_ok = asegurar_contador()
-          releases = todas_las_releases()
-
-          conteo = {c: None for c in CONTADORES}
-          otros = []
-          for r in releases:
-              for a in r.get("assets", []):
-                  base_nombre = a["name"][:-4] if a["name"].endswith(".txt") else None
-                  if r.get("tag_name") == TAG and base_nombre in conteo:
-                      conteo[base_nombre] = a.get("download_count", 0)
-                  elif r.get("tag_name") != TAG:
-                      otros.append((r.get("tag_name") or "(borrador)", a["name"], a.get("download_count", 0)))
+          propios = conteos(REPO)
+          conteo = {c: propios.get(c) for c in CONTADORES}
+          otros = [(k.split(" ", 1)[1].split("/", 1)[0], k.split("/", 1)[1], n) for k, n in propios.items() if k.startswith("release ")]
 
           # 2) Tráfico de GitHub (solo con el secreto TRAFICO_TOKEN)
           vistas = clones = None
@@ -216,9 +246,10 @@ jobs:
               avisos.append("Sin el secreto TRAFICO_TOKEN solo cuento instalaciones y descargas (no visitas ni clones).")
 
           # 3) Historial en la rama "contador"
-          hist_cont = csv_a_filas(leer("contadores.csv"), ["fecha", "cosa"])
-          hist_traf = csv_a_filas(leer("trafico_diario.csv"), ["fecha"])
-          hist_ref = csv_a_filas(leer("referentes.csv"), ["fecha", "sitio"])
+          viejos = {n: leer(n) for n in ("contadores.csv", "trafico_diario.csv", "referentes.csv", "README.md")}
+          hist_cont = csv_a_filas(viejos["contadores.csv"], ["fecha", "cosa"])
+          hist_traf = csv_a_filas(viejos["trafico_diario.csv"], ["fecha"])
+          hist_ref = csv_a_filas(viejos["referentes.csv"], ["fecha", "sitio"])
 
 
           def anterior(cosa):
@@ -232,9 +263,7 @@ jobs:
                   continue
               prev = anterior(c)
               cambios[c] = None if prev is None else n - prev
-              hist_cont[(hoy, c)] = {"fecha": hoy, "cosa": c, "total": n}
-          for tag, archivo, n in otros:
-              cosa = f"release {tag}/{archivo}"
+          for cosa, n in propios.items():
               hist_cont[(hoy, cosa)] = {"fecha": hoy, "cosa": cosa, "total": n}
 
           if vistas is not None:
@@ -254,7 +283,163 @@ jobs:
                   hist_ref[(hoy, r["referrer"])] = {"fecha": hoy, "sitio": r["referrer"],
                                                     "visitas_14_dias": r["count"], "unicos_14_dias": r["uniques"]}
 
-          # 4) Resumen
+          # 4) Datos del tablero: esta app y las demás de APPS
+          def grupo(cosa):
+              return "releases" if cosa.startswith("release ") else cosa
+
+
+          def serie_por_fecha(filas, actuales):
+              """{fecha: {grupo: total}} con hoy reemplazado por los números en vivo."""
+              out = {}
+              for f in filas.values():
+                  out.setdefault(f["fecha"], {}).setdefault(grupo(f["cosa"]), 0)
+                  out[f["fecha"]][grupo(f["cosa"])] += entero(f["total"])
+              hoy_g = {}
+              for cosa, n in actuales.items():
+                  hoy_g[grupo(cosa)] = hoy_g.get(grupo(cosa), 0) + n
+              out[hoy] = hoy_g
+              return out
+
+
+          apps = []
+          for i, (repo, nombre) in enumerate(APPS):
+              if i == 0:
+                  actuales, filas = propios, hist_cont
+              else:
+                  actuales = conteos(repo)
+                  filas = csv_a_filas(leer("contadores.csv", repo), ["fecha", "cosa"])
+                  if not actuales and not filas:
+                      avisos.append(f"No pude leer el contador de {repo}.")
+                      continue
+              apps.append({"repo": repo, "nombre": nombre, "serie": serie_por_fecha(filas, actuales)})
+
+          hace7 = (ahora - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
+          filas_tablero = []
+          for a in apps:
+              fechas = sorted(a["serie"])
+              actual = a["serie"][hoy]
+              base_f = [f for f in fechas if f <= hace7]
+              ref_f = base_f[-1] if base_f else fechas[0]
+              orden = [g for g in ("instalaciones-pinokio", "descarga-windows", "descarga-mac", "releases") if g in actual]
+              orden += sorted(g for g in actual if g not in orden)
+              for g in orden:
+                  antes = a["serie"][ref_f].get(g)
+                  cambio = None if (antes is None or ref_f == hoy) else actual[g] - antes
+                  filas_tablero.append({"app": a["nombre"], "que": CORTOS.get(g, g), "n": actual[g], "cambio": cambio,
+                                        "desde": None if base_f else ref_f})
+
+
+          def nuevas_por_dia(serie):
+              fechas = sorted(serie)
+              out = {}
+              for f0, f1 in zip(fechas, fechas[1:]):
+                  t0 = sum(serie[f0].values())
+                  t1 = sum(serie[f1].values())
+                  out[f1] = max(0, t1 - t0)
+              return out
+
+
+          dias = [(ahora - datetime.timedelta(days=d)).strftime("%Y-%m-%d") for d in range(29, -1, -1)]
+          barras = {a["nombre"]: nuevas_por_dia(a["serie"]) for a in apps}
+          hay_barras = any(barras[n] for n in barras)
+          total_real = sum(f["n"] for f in filas_tablero)
+          cambios_7 = [f["cambio"] for f in filas_tablero if f["cambio"] is not None]
+          cambio_total = sum(cambios_7) if cambios_7 else None
+
+
+          # 5) Tablero en SVG (claro y oscuro), legible en el celular
+          def esc(t):
+              return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+          def miles(n):
+              return f"{n:,}".replace(",", ".")
+
+
+          def svg(tema):
+              c = {
+                  "claro": dict(fondo="#ffffff", tarjeta="#f6f8fa", borde="#d1d9e0", tinta="#1f2328", sub="#59636e",
+                                apps=["#1a8f5e", "#0969da", "#bf3989", "#9a6700"], pos="#1a7f37"),
+                  "oscuro": dict(fondo="#0d1117", tarjeta="#161b22", borde="#30363d", tinta="#e6edf3", sub="#9198a1",
+                                 apps=["#3ddc97", "#4493f8", "#f778ba", "#d29922"], pos="#3fb950"),
+              }[tema]
+              color = {a["nombre"]: c["apps"][i % len(c["apps"])] for i, a in enumerate(apps)}
+              W, P = 600, 28
+              font = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+              o = []
+              y = 0
+              o.append(f'<text x="{P}" y="56" font-size="32" font-weight="700" fill="{c["tinta"]}">Gente real usando tus apps</text>')
+              o.append(f'<text x="{P}" y="90" font-size="20" fill="{c["sub"]}">Instalaciones y descargas. Los bots no cuentan.</text>')
+              o.append(f'<text x="{P}" y="176" font-size="76" font-weight="800" fill="{c["tinta"]}">{miles(total_real)}</text>')
+              if cambio_total is not None:
+                  desde = "en los últimos 7 días" if not any(f["desde"] for f in filas_tablero) else \
+                      "desde el " + datetime.date.fromisoformat(min(f["desde"] for f in filas_tablero if f["desde"])).strftime("%d/%m")
+                  o.append(f'<text x="{W - P}" y="146" text-anchor="end" font-size="34" font-weight="700" fill="{c["pos"]}">+{miles(cambio_total)}</text>')
+                  o.append(f'<text x="{W - P}" y="176" text-anchor="end" font-size="20" fill="{c["sub"]}">{esc(desde)}</text>')
+              else:
+                  o.append(f'<text x="{W - P}" y="176" text-anchor="end" font-size="20" fill="{c["sub"]}">en total</text>')
+              y = 206
+              for f in filas_tablero:
+                  o.append(f'<rect x="{P}" y="{y}" width="{W - 2 * P}" height="80" rx="12" fill="{c["tarjeta"]}" stroke="{c["borde"]}"/>')
+                  o.append(f'<rect x="{P}" y="{y}" width="8" height="80" rx="4" fill="{color[f["app"]]}"/>')
+                  o.append(f'<text x="{P + 24}" y="{y + 32}" font-size="18" font-weight="700" fill="{color[f["app"]]}">{esc(f["app"])}</text>')
+                  o.append(f'<text x="{P + 24}" y="{y + 61}" font-size="22" fill="{c["tinta"]}">{esc(f["que"])}</text>')
+                  o.append(f'<text x="{W - P - 18}" y="{y + 46}" text-anchor="end" font-size="40" font-weight="700" fill="{c["tinta"]}">{miles(f["n"])}</text>')
+                  if f["cambio"]:
+                      cuando = "7 días" if not f["desde"] else "desde el " + datetime.date.fromisoformat(f["desde"]).strftime("%d/%m")
+                      o.append(f'<text x="{W - P - 18}" y="{y + 70}" text-anchor="end" font-size="17" fill="{c["pos"]}">+{miles(f["cambio"])} · {cuando}</text>')
+                  y += 92
+              y += 22
+              o.append(f'<text x="{P}" y="{y + 24}" font-size="24" font-weight="700" fill="{c["tinta"]}">Nuevas por día</text>')
+              o.append(f'<text x="{W - P}" y="{y + 24}" text-anchor="end" font-size="18" fill="{c["sub"]}">últimos 30 días</text>')
+              y += 44
+              lx = P
+              for a in apps:
+                  o.append(f'<rect x="{lx}" y="{y + 2}" width="16" height="16" rx="4" fill="{color[a["nombre"]]}"/>')
+                  o.append(f'<text x="{lx + 24}" y="{y + 17}" font-size="18" fill="{c["sub"]}">{esc(a["nombre"])}</text>')
+                  lx += 24 + int(len(a["nombre"]) * 10) + 28
+              y += 34
+              alto = 190
+              base = y + alto
+              x0, x1 = P + 44, W - P
+              o.append(f'<line x1="{x0}" y1="{base}" x2="{x1}" y2="{base}" stroke="{c["borde"]}" stroke-width="2"/>')
+              if hay_barras:
+                  tope = max(1, max(sum(barras[a["nombre"]].get(d, 0) for a in apps) for d in dias))
+                  paso = max(1, -(-tope // 4))
+                  tope = paso * 4
+                  for k in range(1, 5):
+                      yy = base - alto * k / 4
+                      o.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x1}" y2="{yy:.1f}" stroke="{c["borde"]}" stroke-dasharray="4 6"/>')
+                      o.append(f'<text x="{x0 - 10}" y="{yy + 6:.1f}" text-anchor="end" font-size="17" fill="{c["sub"]}">{miles(paso * k)}</text>')
+                  ancho = (x1 - x0) / len(dias)
+                  for i, d in enumerate(dias):
+                      acum = 0
+                      for a in apps:
+                          v = barras[a["nombre"]].get(d, 0)
+                          if not v:
+                              continue
+                          h = alto * v / tope
+                          o.append(f'<rect x="{x0 + i * ancho + 2:.1f}" y="{base - (acum + h):.1f}" width="{max(2, ancho - 4):.1f}" '
+                                   f'height="{h:.1f}" rx="3" fill="{color[a["nombre"]]}"><title>{esc(a["nombre"])} {d}: {v}</title></rect>')
+                          acum += h
+              else:
+                  o.append(f'<text x="{(x0 + x1) / 2}" y="{base - alto / 2}" text-anchor="middle" font-size="20" fill="{c["sub"]}">'
+                           f'Las barras aparecen a partir del segundo día de datos.</text>')
+              for i in (0, 14, 29):
+                  d = datetime.date.fromisoformat(dias[i]).strftime("%d/%m")
+                  ancho = (x1 - x0) / len(dias)
+                  xx = x0 + i * ancho + ancho / 2
+                  anc = "start" if i == 0 else ("end" if i == 29 else "middle")
+                  xx = x0 if i == 0 else (x1 if i == 29 else xx)
+                  o.append(f'<text x="{xx:.1f}" y="{base + 28}" text-anchor="{anc}" font-size="17" fill="{c["sub"]}">{d}</text>')
+              y = base + 66
+              o.append(f'<text x="{P}" y="{y}" font-size="17" fill="{c["sub"]}">Actualizado {ahora.strftime("%d/%m/%Y %H:%M")} (Argentina). Se revisa cada 3 horas.</text>')
+              H = y + 26
+              return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{font}">'
+                      f'<rect width="{W}" height="{H}" rx="16" fill="{c["fondo"]}"/>' + "".join(o) + "</svg>\n")
+
+
+          # 6) Resumen en texto
           L = [f"# Contador — {REPO}", "",
                f"Actualizado: {ahora.strftime('%d/%m/%Y %H:%M')} (hora Argentina)", "",
                "## Instalaciones y descargas", "",
@@ -267,6 +452,9 @@ jobs:
           if otros:
               L += ["", "### Otros archivos de releases", "", "| Release | Archivo | Descargas |", "|---|---|---:|"]
               L += [f"| {t} | {a} | {n} |" for t, a, n in otros]
+          if len(apps) > 1:
+              L += ["", "### Las otras apps", "", "| App | Qué | Total |", "|---|---|---:|"]
+              L += [f"| {f['app']} | {f['que']} | {f['n']} |" for f in filas_tablero if f["app"] != apps[0]["nombre"]]
           if vistas is not None:
               L += ["", "## GitHub, últimos 14 días", "",
                     "Incluye bots y tus propias visitas. Que los clones superen a las instalaciones es normal.", "",
@@ -283,14 +471,27 @@ jobs:
                   L += ["", f"Guardado desde el {desde}: {tv} visitas y {tc} clones en total (GitHub solo muestra 14 días; acá no se pierde)."]
           L += ["", "Archivos con el historial completo en esta rama: `contadores.csv`, `trafico_diario.csv`, `referentes.csv`."]
 
-          error = guardar({
-              "README.md": "\n".join(L + ([""] + ["## Avisos", ""] + [f"- {a}" for a in avisos] if avisos else [])) + "\n",
+          csvs = {
               "contadores.csv": filas_a_csv(hist_cont, ["fecha", "cosa", "total"]),
               "trafico_diario.csv": filas_a_csv(hist_traf, ["fecha", "visitas", "visitantes_unicos", "clones", "clonadores_unicos"]),
               "referentes.csv": filas_a_csv(hist_ref, ["fecha", "sitio", "visitas_14_dias", "unicos_14_dias"]),
-          }, f"contador {hoy}")
-          if error:
-              avisos.append("Historial: " + error + ".")
+          }
+          v = ahora.strftime("%Y%m%d%H%M")
+          crudo = f"https://raw.githubusercontent.com/{REPO}/{RAMA}"
+          tablero = ["<picture>",
+                     f'  <source media="(prefers-color-scheme: dark)" srcset="{crudo}/tablero-oscuro.svg?v={v}">',
+                     f'  <img alt="Tablero del contador" src="{crudo}/tablero-claro.svg?v={v}" width="600">',
+                     "</picture>", ""]
+          readme = "\n".join(tablero + L + ([""] + ["## Avisos", ""] + [f"- {a}" for a in avisos] if avisos else [])) + "\n"
+          # Guarda si cambió algún número o si es la primera revisión del día
+          mismo_dia = ahora.strftime("%d/%m/%Y") in viejos["README.md"] and "tablero-claro.svg" in viejos["README.md"]
+          if all(csvs[n] == viejos[n] for n in csvs) and mismo_dia:
+              print("Sin novedades desde la última revisión de hoy: no guardo nada.")
+          else:
+              error = guardar({"README.md": readme, "tablero-claro.svg": svg("claro"), "tablero-oscuro.svg": svg("oscuro"), **csvs},
+                              f"contador {hoy}")
+              if error:
+                  avisos.append("Historial: " + error + ".")
 
           if avisos:
               L += ["", "## Avisos", ""] + [f"- {a}" for a in avisos]
