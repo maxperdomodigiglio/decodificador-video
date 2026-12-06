@@ -1,0 +1,304 @@
+# Contador de instalaciones, descargas y visitas.
+# No crea páginas ni cambia links: usa una release técnica llamada "contador"
+# y guarda el historial en una rama aparte llamada "contador".
+# Para ver los números: pestaña Actions -> Contador -> última ejecución,
+# o cambiá a la rama "contador" en la página del repo.
+
+name: Contador
+
+on:
+  schedule:
+    - cron: "41 10 * * *"   # todos los días a las 07:41 de Argentina
+  workflow_dispatch:         # botón "Run workflow" para correrlo cuando quieras
+  push:
+    branches: [main]
+    paths: [".github/workflows/contador.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: contador
+
+jobs:
+  contar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Contar instalaciones, descargas y visitas
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRAFICO_TOKEN: ${{ secrets.TRAFICO_TOKEN }}
+          REPO: ${{ github.repository }}
+          CONTADORES: "instalaciones-pinokio"
+        shell: python3 {0}
+        run: |
+          import base64, csv, datetime, io, json, os, sys, urllib.error, urllib.request
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO = os.environ["REPO"]
+          TOKEN = os.environ["GH_TOKEN"]
+          TRAFICO = (os.environ.get("TRAFICO_TOKEN") or "").strip()
+          CONTADORES = (os.environ.get("CONTADORES") or "instalaciones-pinokio").split()
+          TAG = "contador"
+          RAMA = "contador"
+          NOMBRES = {
+              "instalaciones-pinokio": "Instalaciones completas por Pinokio",
+              "descarga-windows": "Descargas para Windows (botón de la página)",
+              "descarga-mac": "Descargas para Mac (botón de la página)",
+          }
+          AR = datetime.timezone(datetime.timedelta(hours=-3))
+          ahora = datetime.datetime.now(AR)
+          hoy = ahora.strftime("%Y-%m-%d")
+          avisos = []
+
+
+          def gh(metodo, url, token=None, datos=None, crudo=None, tipo=None):
+              if not url.startswith("http"):
+                  url = API + url
+              h = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + (token or TOKEN),
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "contador",
+              }
+              cuerpo = None
+              if datos is not None:
+                  cuerpo = json.dumps(datos).encode("utf-8")
+                  h["Content-Type"] = "application/json"
+              elif crudo is not None:
+                  cuerpo = crudo
+                  h["Content-Type"] = tipo or "application/octet-stream"
+              req = urllib.request.Request(url, data=cuerpo, method=metodo, headers=h)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      txt = r.read()
+                      return r.status, (json.loads(txt) if txt else None)
+              except urllib.error.HTTPError as e:
+                  txt = e.read()
+                  try:
+                      return e.code, (json.loads(txt) if txt else None)
+                  except ValueError:
+                      return e.code, None
+              except urllib.error.URLError as e:
+                  return 0, {"message": str(e)}
+
+
+          # 1) La release técnica "contador" con un archivito por cada cosa que se cuenta
+          def asegurar_contador():
+              s, rel = gh("GET", f"/repos/{REPO}/releases/tags/{TAG}")
+              if s == 404:
+                  s, rel = gh("POST", f"/repos/{REPO}/releases", datos={
+                      "tag_name": TAG,
+                      "name": "contador (no borrar)",
+                      "body": "Release técnica: sus archivos solo sirven para contar instalaciones y descargas. No hace falta bajarlos.",
+                      "prerelease": True,
+                      "make_latest": "false",
+                  })
+                  if s != 201:
+                      avisos.append(f"No pude crear la release '{TAG}' (error {s}).")
+                      return False
+              elif s != 200:
+                  avisos.append(f"No pude leer la release '{TAG}' (error {s}).")
+                  return False
+              tiene = {a["name"] for a in rel.get("assets", [])}
+              subir = rel["upload_url"].split("{")[0]
+              for c in CONTADORES:
+                  nombre = c + ".txt"
+                  if nombre in tiene:
+                      continue
+                  s, _ = gh("POST", f"{subir}?name={nombre}",
+                            crudo=b"Contador: este archivo no hace falta bajarlo.\n", tipo="text/plain")
+                  if s not in (200, 201):
+                      avisos.append(f"No pude subir {nombre} a la release '{TAG}' (error {s}).")
+              return True
+
+
+          def todas_las_releases():
+              out, p = [], 1
+              while True:
+                  s, d = gh("GET", f"/repos/{REPO}/releases?per_page=100&page={p}")
+                  if s != 200 or not d:
+                      break
+                  out += d
+                  if len(d) < 100:
+                      break
+                  p += 1
+              return out
+
+
+          def leer(ruta):
+              s, d = gh("GET", f"/repos/{REPO}/contents/{ruta}?ref={RAMA}")
+              if s == 200 and isinstance(d, dict) and d.get("content"):
+                  return base64.b64decode(d["content"]).decode("utf-8")
+              return ""
+
+
+          def csv_a_filas(texto, claves):
+              filas = {}
+              if texto.strip():
+                  for f in csv.DictReader(io.StringIO(texto)):
+                      filas[tuple(f.get(k, "") for k in claves)] = f
+              return filas
+
+
+          def filas_a_csv(filas, campos):
+              buf = io.StringIO()
+              w = csv.DictWriter(buf, fieldnames=campos, lineterminator="\n")
+              w.writeheader()
+              for k in sorted(filas):
+                  w.writerow({c: filas[k].get(c, "") for c in campos})
+              return buf.getvalue()
+
+
+          def entero(x):
+              try:
+                  return int(x)
+              except (TypeError, ValueError):
+                  return 0
+
+
+          def guardar(archivos, mensaje):
+              s, ref = gh("GET", f"/repos/{REPO}/git/ref/heads/{RAMA}")
+              padre = base = None
+              if s == 200:
+                  padre = ref["object"]["sha"]
+                  s, com = gh("GET", f"/repos/{REPO}/git/commits/{padre}")
+                  if s != 200:
+                      return f"no pude leer la rama '{RAMA}' (error {s})"
+                  base = com["tree"]["sha"]
+              arbol = {"tree": [{"path": p, "mode": "100644", "type": "blob", "content": t} for p, t in archivos.items()]}
+              if base:
+                  arbol["base_tree"] = base
+              s, t = gh("POST", f"/repos/{REPO}/git/trees", datos=arbol)
+              if s != 201:
+                  return f"no pude armar el guardado (error {s})"
+              s, c = gh("POST", f"/repos/{REPO}/git/commits",
+                        datos={"message": mensaje, "tree": t["sha"], "parents": [padre] if padre else []})
+              if s != 201:
+                  return f"no pude guardar el historial (error {s})"
+              if padre:
+                  s, _ = gh("PATCH", f"/repos/{REPO}/git/refs/heads/{RAMA}", datos={"sha": c["sha"], "force": False})
+              else:
+                  s, _ = gh("POST", f"/repos/{REPO}/git/refs", datos={"ref": "refs/heads/" + RAMA, "sha": c["sha"]})
+              if s not in (200, 201):
+                  return f"no pude actualizar la rama '{RAMA}' (error {s})"
+              return None
+
+
+          contador_ok = asegurar_contador()
+          releases = todas_las_releases()
+
+          conteo = {c: None for c in CONTADORES}
+          otros = []
+          for r in releases:
+              for a in r.get("assets", []):
+                  base_nombre = a["name"][:-4] if a["name"].endswith(".txt") else None
+                  if r.get("tag_name") == TAG and base_nombre in conteo:
+                      conteo[base_nombre] = a.get("download_count", 0)
+                  elif r.get("tag_name") != TAG:
+                      otros.append((r.get("tag_name") or "(borrador)", a["name"], a.get("download_count", 0)))
+
+          # 2) Tráfico de GitHub (solo con el secreto TRAFICO_TOKEN)
+          vistas = clones = None
+          referentes = []
+          if TRAFICO:
+              s1, vistas = gh("GET", f"/repos/{REPO}/traffic/views", token=TRAFICO)
+              s2, clones = gh("GET", f"/repos/{REPO}/traffic/clones", token=TRAFICO)
+              s3, ref = gh("GET", f"/repos/{REPO}/traffic/popular/referrers", token=TRAFICO)
+              if s1 != 200 or s2 != 200:
+                  vistas = clones = None
+                  avisos.append("El secreto TRAFICO_TOKEN no puede leer el tráfico de este repo: "
+                                "el token necesita acceso a este repo con el permiso 'Administration: Read-only'.")
+              elif s3 == 200 and isinstance(ref, list):
+                  referentes = ref
+          else:
+              avisos.append("Sin el secreto TRAFICO_TOKEN solo cuento instalaciones y descargas (no visitas ni clones).")
+
+          # 3) Historial en la rama "contador"
+          hist_cont = csv_a_filas(leer("contadores.csv"), ["fecha", "cosa"])
+          hist_traf = csv_a_filas(leer("trafico_diario.csv"), ["fecha"])
+          hist_ref = csv_a_filas(leer("referentes.csv"), ["fecha", "sitio"])
+
+
+          def anterior(cosa):
+              previas = sorted(k[0] for k in hist_cont if k[1] == cosa and k[0] < hoy)
+              return entero(hist_cont[(previas[-1], cosa)]["total"]) if previas else None
+
+
+          cambios = {}
+          for c, n in conteo.items():
+              if n is None:
+                  continue
+              prev = anterior(c)
+              cambios[c] = None if prev is None else n - prev
+              hist_cont[(hoy, c)] = {"fecha": hoy, "cosa": c, "total": n}
+          for tag, archivo, n in otros:
+              cosa = f"release {tag}/{archivo}"
+              hist_cont[(hoy, cosa)] = {"fecha": hoy, "cosa": cosa, "total": n}
+
+          if vistas is not None:
+              for v in vistas.get("views", []):
+                  f = v["timestamp"][:10]
+                  fila = hist_traf.setdefault((f,), {"fecha": f})
+                  fila["visitas"], fila["visitantes_unicos"] = v["count"], v["uniques"]
+              for c in clones.get("clones", []):
+                  f = c["timestamp"][:10]
+                  fila = hist_traf.setdefault((f,), {"fecha": f})
+                  fila["clones"], fila["clonadores_unicos"] = c["count"], c["uniques"]
+              for fila in hist_traf.values():
+                  for campo in ("visitas", "visitantes_unicos", "clones", "clonadores_unicos"):
+                      if fila.get(campo) in (None, ""):
+                          fila[campo] = 0
+              for r in referentes:
+                  hist_ref[(hoy, r["referrer"])] = {"fecha": hoy, "sitio": r["referrer"],
+                                                    "visitas_14_dias": r["count"], "unicos_14_dias": r["uniques"]}
+
+          # 4) Resumen
+          L = [f"# Contador — {REPO}", "",
+               f"Actualizado: {ahora.strftime('%d/%m/%Y %H:%M')} (hora Argentina)", "",
+               "## Instalaciones y descargas", "",
+               "Total desde que arrancó el contador. Estos sí son de gente: un bot que clona el repo no corre la instalación ni toca el botón.", "",
+               "| Qué | Total | Desde la revisión anterior |", "|---|---:|---:|"]
+          for c in CONTADORES:
+              n = conteo.get(c)
+              d = cambios.get(c)
+              L.append(f"| {NOMBRES.get(c, c)} | {'—' if n is None else n} | {'—' if d is None else f'{d:+d}'} |")
+          if otros:
+              L += ["", "### Otros archivos de releases", "", "| Release | Archivo | Descargas |", "|---|---|---:|"]
+              L += [f"| {t} | {a} | {n} |" for t, a, n in otros]
+          if vistas is not None:
+              L += ["", "## GitHub, últimos 14 días", "",
+                    "Incluye bots y tus propias visitas. Que los clones superen a las instalaciones es normal.", "",
+                    "| | Total | Únicos |", "|---|---:|---:|",
+                    f"| Visitas a la página | {vistas.get('count', 0)} | {vistas.get('uniques', 0)} |",
+                    f"| Clones | {clones.get('count', 0)} | {clones.get('uniques', 0)} |"]
+              if referentes:
+                  L += ["", "### De dónde llega la gente (14 días)", "", "| Sitio | Visitas | Únicos |", "|---|---:|---:|"]
+                  L += [f"| {r['referrer']} | {r['count']} | {r['uniques']} |" for r in referentes]
+              if hist_traf:
+                  desde = min(k[0] for k in hist_traf)
+                  tv = sum(entero(f.get("visitas")) for f in hist_traf.values())
+                  tc = sum(entero(f.get("clones")) for f in hist_traf.values())
+                  L += ["", f"Guardado desde el {desde}: {tv} visitas y {tc} clones en total (GitHub solo muestra 14 días; acá no se pierde)."]
+          L += ["", "Archivos con el historial completo en esta rama: `contadores.csv`, `trafico_diario.csv`, `referentes.csv`."]
+
+          error = guardar({
+              "README.md": "\n".join(L + ([""] + ["## Avisos", ""] + [f"- {a}" for a in avisos] if avisos else [])) + "\n",
+              "contadores.csv": filas_a_csv(hist_cont, ["fecha", "cosa", "total"]),
+              "trafico_diario.csv": filas_a_csv(hist_traf, ["fecha", "visitas", "visitantes_unicos", "clones", "clonadores_unicos"]),
+              "referentes.csv": filas_a_csv(hist_ref, ["fecha", "sitio", "visitas_14_dias", "unicos_14_dias"]),
+          }, f"contador {hoy}")
+          if error:
+              avisos.append("Historial: " + error + ".")
+
+          if avisos:
+              L += ["", "## Avisos", ""] + [f"- {a}" for a in avisos]
+          texto = "\n".join(L) + "\n"
+          print(texto)
+          salida = os.environ.get("GITHUB_STEP_SUMMARY")
+          if salida:
+              with open(salida, "a", encoding="utf-8") as f:
+                  f.write(texto)
+          if not contador_ok:
+              sys.exit(1)

@@ -13,6 +13,25 @@ module.exports = {
         ]
       }
     },
+    // Contador: avisa a GitHub que se terminó una instalación (no baja nada útil y, si no hay internet, sigue igual)
+    {
+      when: "{{platform === 'win32'}}",
+      method: "shell.run",
+      params: {
+        message: [
+          "curl -s -L --max-time 20 -o NUL https://github.com/maxperdomodigiglio/decodificador-video/releases/download/contador/instalaciones-pinokio.txt || echo ok"
+        ]
+      }
+    },
+    {
+      when: "{{platform !== 'win32'}}",
+      method: "shell.run",
+      params: {
+        message: [
+          "curl -s -L --max-time 20 -o /dev/null https://github.com/maxperdomodigiglio/decodificador-video/releases/download/contador/instalaciones-pinokio.txt || echo ok"
+        ]
+      }
+    },
     {
       method: "notify",
       params: { html: "Decodificador de video instalado. Tocá <b>Iniciar</b>." }
