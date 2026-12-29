@@ -1,13 +1,13 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/maxperdomodigiglio/decodificador-video/contador/tablero-oscuro.svg?v=202612291429">
-  <img alt="Tablero del contador" src="https://raw.githubusercontent.com/maxperdomodigiglio/decodificador-video/contador/tablero-claro.svg?v=202612291429" width="600">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/maxperdomodigiglio/decodificador-video/contador/tablero-oscuro.svg?v=202612292054">
+  <img alt="Tablero del contador" src="https://raw.githubusercontent.com/maxperdomodigiglio/decodificador-video/contador/tablero-claro.svg?v=202612292054" width="600">
 </picture>
 
 **[Actualizar ahora](https://github.com/maxperdomodigiglio/decodificador-video/actions/workflows/contador.yml)** → botón *Run workflow* → *Run workflow*. También se actualiza solo con cada cambio que subís a la app.
 
 # Contador — maxperdomodigiglio/decodificador-video
 
-Actualizado: 29/12/2026 14:29 (hora Argentina)
+Actualizado: 29/12/2026 20:54 (hora Argentina)
 
 ## Instalaciones y descargas
 
