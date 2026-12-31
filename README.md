@@ -36,7 +36,7 @@ Está en la carpeta `docs/` y se publica sola con GitHub Pages:
 
 - **Link de YouTube** (sin descargar nada): pegás el link (o un link por parte) y el video se reproduce
   dentro de la página, que lo lee capturando su propia pestaña (aceptás “compartir esta pestaña” una vez).
-  La página maneja el reproductor: lo lee a 0,5×, y al final **vuelve sola a los minutos donde faltan
+  La página maneja el reproductor: lo lee a la velocidad que aguante la PC (hasta 1×), y al final **vuelve sola a los minutos donde faltan
   bloques** y los relee más lento. Funciona en **Chrome o Edge de computadora** (los celulares no permiten
   capturar la pantalla: ahí se usa la cámara). El video tiene que ser **No listado o Público** y con
   «Permitir inserción» activado (viene activado por defecto).
@@ -101,11 +101,17 @@ Cada pocos segundos aparece un QR de **metadatos** (nombre, tamaño, SHA-256, ta
 |---|---|---|---|---|---|---|---|---|---|
 | **YouTube 1080p (recomendado)** | 1920×1080 | 30 | 2 | 2 (2×1) | 8 | v23-M | 800 B | ~21 KB/s (74 MB/h) | 1 h 21 min |
 | **YouTube 4K (rápido)** | 3840×2160 | 30 | 2 | 6 (3×2) | 8 | v27-M | 1060 B | ~84 KB/s (296 MB/h) | 20 min |
+| YouTube 1080p · turbo | 1920×1080 | 30 | 1 | 2 (2×1) | 8 | v23-M | 800 B | ~42 KB/s (149 MB/h) | 40 min |
+| YouTube 4K · turbo | 3840×2160 | 30 | 1 | 6 (3×2) | 8 | v27-M | 1060 B | ~168 KB/s (591 MB/h) | 10 min |
 | Pantalla → cámara | 1920×1080 | 15 | 3 | 1 | 12 | v16-Q | 280 B | ~1 KB/s | solo archivos chicos |
 | Local, sin recompresión | 1920×1080 | 30 | 1 | 2 (2×1) | 5 | v40-L | 2830 B | ~156 KB/s (550 MB/h) | 11 min |
 
 Ejemplo con **1 GB**: perfil 4K → 3 h 27 min de video (1 solo video); perfil 1080p → 13 h 48 min, dividido
 automáticamente en 2 videos (YouTube no acepta más de 12 h por video).
+
+**Turbo** pone un QR distinto en cada cuadro: mitad de duración y mitad de trabajo en las dos puntas. A cambio
+tolera menos compresión: en las pruebas leyó el 100 % desde 2,5 Mbps (1080p) y 10 Mbps (4K), pero no aguanta una
+descarga en 720p. Si faltan bloques, usá el perfil normal.
 
 **Reglas que salen de las pruebas** (recomprimiendo con H.264 y VP9 muy por debajo del bitrate de YouTube):
 
@@ -148,11 +154,25 @@ El panel derecho muestra:
 La vista en vivo marca en verde cada QR leído; el mapa de bloques se va pintando y la captura se detiene sola
 cuando el archivo está completo y verificado.
 
-## 7. Velocidad de procesamiento
+## 7. Velocidad en PC lentas o sin placa de video
 
-Medido en una máquina de solo 2 núcleos: render a 2× tiempo real, lectura a 6,5× tiempo real.
-En una PC moderna es varias veces más rápido. Con placa NVIDIA podés elegir **h264_nvenc** en
-"Codificador" para renderizar más rápido.
+Medido en una máquina de 2 núcleos, sin placa, con 1 MB en el perfil 1080p (50 s de video):
+
+| | Antes | Ahora | Ahora, Turbo |
+|---|---|---|---|
+| Codificar (app) | 26,4 s | 12,0 s | 8,7 s |
+| Leer (app) | 9,2 s | 4,6 s | 3,0 s |
+| Leer un archivo (web) | 75 s | 10 s | — |
+| Leer un link de YouTube (web, simulado) | 95 s | 50 s | — |
+
+- **1 píxel por punto**: como cada punto del QR mide 8 px exactos, los cuadros se arman y se leen reducidos 64
+  veces, sin buscar los códigos en la imagen. Si algún bloque no se puede leer así, ese tramo se relee con el
+  lector completo.
+- **Codificador «Automático»**: prueba en la PC los que haya (NVIDIA, Intel, AMD, Mac o procesador) y usa el más
+  rápido que se lea bien. Al leer, también prueba si conviene que la gráfica descomprima el video.
+- **Compresión previa**: si el archivo se achica (documentos, planillas, código, imágenes sin comprimir), viaja
+  comprimido y se descomprime solo. ZIP, fotos y videos no cambian.
+- **Web**: los archivos se decodifican con WebCodecs, sin reproducirlos. Si el navegador no lo soporta, los reproduce.
 
 ## 8. Variables opcionales
 
@@ -163,4 +183,4 @@ En una PC moderna es varias veces más rápido. Con placa NVIDIA podés elegir *
 ## 9. Licencias
 
 Código del proyecto: MIT. El decodificador web incluye zxing-wasm (MIT, basado en zxing-cpp, Apache-2.0)
-y hash-wasm (MIT); ver `docs/vendor/LICENCIAS.txt`.
+hash-wasm (MIT) y Mediabunny (MPL-2.0); ver `docs/vendor/LICENCIAS.txt`.

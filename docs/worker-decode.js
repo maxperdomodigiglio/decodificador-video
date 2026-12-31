@@ -34,6 +34,28 @@ function toImageData(m) {
   return new ImageData(new Uint8ClampedArray(m.buffer), m.width, m.height);
 }
 
+let small = null, sctx = null;
+async function fast(m) {
+  const lay = m.layout, b = m.bitmap;
+  const f = Math.min(1, (4 * lay.W) / lay.mp / b.width);            // 4 píxeles por módulo como mucho
+  const w = Math.round(b.width * f), h = Math.round(b.height * f);
+  if (!small || small.width !== w || small.height !== h) {
+    small = new OffscreenCanvas(w, h);
+    sctx = small.getContext("2d", { willReadFrequently: true });
+  }
+  sctx.drawImage(b, 0, 0, w, h);
+  const im = { data: sctx.getImageData(0, 0, w, h).data, w, h, stride: w * 4, px: 4, off: 1 };
+  const items = [];
+  for (let c = 0; c < lay.cells.length; c++) {
+    const it = await DV.readBits(ZXingWASM, DV.sampleCell(im, lay, c), lay.n);
+    if (it && it.k !== "X") items.push(it);
+  }
+  if (items.length < lay.cells.length) return null;                 // faltó alguno: lector completo
+  b.close();
+  return { msg: { type: "result", id: m.id, scene: m.scene, items, polys: [], n: items.length, w, h },
+           transfer: items.filter((i) => i.payload).map((i) => i.payload.buffer) };
+}
+
 async function read(img, opts) {
   try {
     return await ZXingWASM.readBarcodes(img, opts);
@@ -47,6 +69,11 @@ self.onmessage = async (ev) => {
   if (m.type !== "frame") return;
   if (!ready) await readyP;
   const t0 = performance.now();
+  // Lector rápido: si ya se sabe dónde está cada QR alcanza con una copia chica de la imagen
+  if (m.layout && m.bitmap) {
+    const r = await fast(m);
+    if (r) { self.postMessage({ ...r.msg, ms: performance.now() - t0 }, r.transfer); return; }
+  }
   let img;
   try {
     img = toImageData(m);

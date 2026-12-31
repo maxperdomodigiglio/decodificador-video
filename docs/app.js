@@ -113,7 +113,8 @@
     if (!w) return false;
     if (scene) scene.pending = true;
     const job = { type: "frame", id: ++S.jobId, scene: scene ? scene.id : 0, expected: S.expected,
-                  rotate: !!rotate, maxH: S.maxH };
+                  rotate: !!rotate, maxH: S.maxH,
+                  layout: S.mode === "cam" || S.mode === "screen" ? null : S.layout };
     const fail = () => { S.idle.push(w); if (scene) scene.pending = false; };
     if (S.offscreen && window.createImageBitmap) {
       createImageBitmap(video).then((bmp) => w.postMessage({ ...job, bitmap: bmp }, [bmp])).catch(fail);
@@ -276,6 +277,28 @@
 
   function waitEvent(el, name) { return new Promise((res) => el.addEventListener(name, res, { once: true })); }
 
+  /** Lectura rápida: decodifica el archivo sin reproducirlo. Devuelve {ok} (false → usar la reproducción). */
+  function readFast(file) {
+    if (typeof VideoDecoder === "undefined" || typeof OffscreenCanvas === "undefined") return Promise.resolve({ ok: false });
+    return new Promise((res) => {
+      let w;
+      try { w = new Worker("worker-file.js"); } catch (e) { res({ ok: false }); return; }
+      const end = (r) => { w.terminate(); S.fast = null; res(r); };
+      S.fast = { stop: () => end({ ok: false, stopped: true }), t: 0, dur: 0, x: 0 };
+      const qr0 = S.qr;
+      w.onerror = (e) => end({ ok: false, why: e.message });
+      w.onmessage = (ev) => {
+        const m = ev.data;
+        if (m.type === "items") store.postMessage(m, m.items.filter((i) => i.payload).map((i) => i.payload.buffer));
+        else if (m.type === "progress") { Object.assign(S.fast, m); S.qr = qr0 + m.qr; S.frames = m.frames; }
+        else if (m.type === "end") { if (m.qr) S.qr = qr0 + m.qr; end(m); }
+      };
+      const metas = {};
+      if (S.meta && S.current) metas[S.current] = S.meta;
+      w.postMessage({ file, metas });
+    });
+  }
+
   async function playWhole(file) {
     useFileUrl(file);
     if (video.readyState < 1) await waitEvent(video, "loadedmetadata");
@@ -298,18 +321,34 @@
     S.maxH = parseInt($("maxh").value, 10) || 0;
     S.mode = "file"; S.running = true;
     resetCounters();
-    $("preview-box").hidden = false;
+    const auto = $("speed").value === "auto";
     updateButtons();
-    setStatus("Leyendo video…");
     for (S.fileIdx = 0; S.fileIdx < S.files.length && S.running; S.fileIdx++) {
-      await playWhole(S.files[S.fileIdx]);
+      const file = S.files[S.fileIdx];
+      let r = { ok: false };
+      if (auto) {
+        setStatus("Leyendo el video a toda velocidad…");
+        $("preview-box").hidden = true;
+        r = await readFast(file);
+        S.lastFast = r;
+        await settle();
+      }
+      if (!S.running) break;
+      if (!r.ok) {                       // navegador o video no compatible: reproducirlo, como siempre
+        setStatus("Leyendo video…");
+        $("preview-box").hidden = false;
+        await playWhole(file);
+      }
     }
     const wasRunning = S.running;
+    if (wasRunning) await settle();
+    const sum = S.summary;
     stopAll();
-    if (wasRunning) {
-      store.postMessage({ type: "finalize" });
-      setStatus("Video leído completo.");
-    }
+    if (!wasRunning) return;
+    store.postMessage({ type: "finalize" });
+    setStatus("Video leído completo.");
+    if (auto && sum && !sum.done && sum.needCount && sum.meta && !sum.meta.subset &&
+        missingWindows(sum).some((w) => w.part <= S.files.length)) await rescanMissing(null);
   }
 
   /** Tramos del video original (parte, segundo inicial y final) donde están los bloques faltantes. */
@@ -406,6 +445,7 @@
     S.running = false;
     S.pausedForWorkers = false;
     S.waiting = null;
+    if (S.fast) S.fast.stop();
     try { video.pause(); } catch (e) {}
     if (S.stream) { S.stream.getTracks().forEach((t) => t.stop()); S.stream = null; video.srcObject = null; }
     if (Y.adapter || !$("yt-stage").hidden) closeYouTube();
@@ -576,6 +616,11 @@
   /** Reproduce [t0, t1) a la velocidad pedida y espera a que termine (o a que se detenga la lectura). */
   async function ytPlaySegment(t0, t1, rate) {
     const a = Y.adapter;
+    // Automática: arranca según el video (15 QR distintos/s → 1×, 30 → 0,5×) y baja si esta PC no llega a leerlos
+    const auto = rate === "auto";
+    const distinct = () => (S.meta ? S.meta.fps / S.meta.rep : 0);
+    let metaSeen = !!S.meta, ckT = null, ckQ = 0;
+    if (auto) rate = Y.rate || (S.meta && distinct() <= 16 ? 1 : 0.5);
     a.setRate(rate);
     a.seek(Math.max(0, t0));
     S.prevThumb = null; S.scene = null;
@@ -594,6 +639,17 @@
       }
       if (a.ended() || (d && t >= d - 0.05)) break;
       if (t1 !== Infinity && t >= t1) break;
+      if (auto && S.meta) {
+        if (!metaSeen) { metaSeen = true; if (distinct() <= 16) { rate = 1; a.setRate(rate); } }
+        // (los 2 primeros y los 2 últimos segundos son una imagen fija: ahí no se puede medir)
+        if (t < t0 + 3 || (d && t > d - 2.5)) ckT = null;
+        else if (ckT === null) { ckT = t; ckQ = S.qr; }
+        else if (t - ckT > 5) {
+          const frac = (S.qr - ckQ) / ((t - ckT) * distinct() * S.expected);
+          if (frac < 0.85 && rate > 0.25) { rate = Math.max(0.25, rate / 2); a.setRate(rate); }
+          Y.rate = rate; ckT = t; ckQ = S.qr;
+        }
+      }
       still = Math.abs(t - lastT) < 0.001 ? still + 1 : 0;     // cargando: esperar, pero no para siempre
       lastT = t;
       if (still > 250) { setStatus("YouTube dejó de avanzar (¿se cortó la conexión?)."); break; }
@@ -627,6 +683,7 @@
     }
     if (S.running) return;
     Y.ids = ids;
+    Y.rate = 0;
     openYouTube();
     let stream = null;
     try {
@@ -668,7 +725,7 @@
     resetCounters();
     updateButtons();
     scheduleFrame();
-    const rate = parseFloat($("yt-speed").value) || 0.5;
+    const rate = parseFloat($("yt-speed").value) || "auto";
 
     if (fresh) {                                       // 1) pasada completa, parte por parte
       for (let i = 0; i < ids.length && S.running; i++) {
@@ -734,6 +791,7 @@
     if (m.current !== S.current) { S.current = m.current; clearResult(); }
     S.meta = sum ? sum.meta : null;
     S.expected = (S.meta && S.meta.cols) || 1;
+    S.layout = DV.fastLayout(S.meta);
     // selector de recepciones
     const sel = $("session-select");
     const opts = (m.list || []).map((s) => {
@@ -907,6 +965,13 @@
     const src = S.mode === "yt" ? `YouTube · parte ${Y.part + 1}/${Y.ids.length} · ${DV.humanTime(Y.t)}` :
       S.mode === "file" ? `video ${S.fileIdx + 1}/${S.files.length} · ${DV.humanTime(video.currentTime)}` :
       S.mode === "rescan" ? "re-escaneo" : S.mode === "cam" ? "cámara" : "pantalla";
+    if (S.fast) {
+      const f = S.fast, left = f.x > 0 ? (f.dur - f.t) / f.x : 0;
+      $("reader-info").textContent = `Lectura rápida · video ${S.fileIdx + 1}/${S.files.length} · ${DV.humanTime(f.t)} de ` +
+        `${DV.humanTime(f.dur)} · ${f.x.toFixed(1)}× la velocidad del video · restante ≈ ${DV.humanTime(left)}`;
+      $("st-qr").textContent = fmt(S.qr);
+      return;
+    }
     const spd = S.mode === "file" || S.mode === "rescan" ? ` · velocidad ${S.rate.toFixed(2)}×` : "";
     $("reader-info").textContent = `Leyendo ${src} · ${fmt(S.frames)} fotogramas · ${(S.qr / Math.max(el, 0.001)).toFixed(1)} QR/s · ${S.workers.length} lectores${spd}`;
     $("st-qr").textContent = fmt(S.qr);

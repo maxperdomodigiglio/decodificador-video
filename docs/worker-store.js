@@ -389,8 +389,17 @@ async function maybeFinish(s) {
 
 async function sendFile(s) {
   const size = s.meta ? s.meta.size : (s.total - 1) * s.cb + (s.lastLen || 0);
-  const file = await s.be.finalFile(size, s.cb, s.fileName());
-  post({ type: "file", fid: s.fid, name: s.fileName(), file, verified: s.verified, sha: s.sha });
+  let file = await s.be.finalFile(size, s.cb, s.fileName()), name = s.fileName();
+  const z = s.meta && s.meta.z;
+  if (z && s.verified && typeof DecompressionStream !== "undefined") {   // viajó comprimido: descomprimirlo
+    try {
+      const b = await new Response(file.stream().pipeThrough(new DecompressionStream("gzip"))).blob();
+      if (b.size !== z.s) throw new Error("tamaño inesperado");
+      name = String(z.n).replace(/[\\/:*?"<>|\x00-\x1f]/g, "_");
+      file = new File([b], name, { type: "application/octet-stream" });
+    } catch (e) { post({ type: "log", msg: "Llegó bien, pero no pude descomprimirlo acá: se descarga como .gz." }); }
+  }
+  post({ type: "file", fid: s.fid, name, file, verified: s.verified, sha: s.sha });
 }
 
 const queue = [];

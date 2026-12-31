@@ -41,6 +41,7 @@ posición; en RAM solo vive un mapa de 1 byte por bloque.
 import os
 import re
 import sys
+import zlib
 import json
 import math
 import time
@@ -52,7 +53,7 @@ import subprocess
 import traceback
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -79,6 +80,7 @@ DATA_DIR = Path((os.environ.get("DV_DATA") or os.environ.get("QRVAULT_DATA")) or
 OUT_DIR = DATA_DIR / "salidas"        # videos generados
 SESS_DIR = DATA_DIR / "sesiones"      # recepciones en curso (reanudables)
 RECV_DIR = DATA_DIR / "recibidos"     # archivos reconstruidos y verificados
+TMP_DIR = DATA_DIR / "tmp"              # copia comprimida mientras se genera el video (se borra sola)
 for _d in (OUT_DIR, SESS_DIR, RECV_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
@@ -113,6 +115,12 @@ PROFILES = {
         max_min=690),
     "YouTube 4K · rápido (subí en 4K)": dict(
         res="3840x2160", fps=30, rep=2, grid="6 (3×2)", mp=8, version=0, ecc="M", quiet=4, parity=10, crf=16,
+        max_min=690),
+    "YouTube 1080p · turbo (mitad de duración)": dict(
+        res="1920x1080", fps=30, rep=1, grid="2 (2×1)", mp=8, version=0, ecc="M", quiet=4, parity=10, crf=16,
+        max_min=690),
+    "YouTube 4K · turbo (mitad de duración)": dict(
+        res="3840x2160", fps=30, rep=1, grid="6 (3×2)", mp=8, version=0, ecc="M", quiet=4, parity=10, crf=16,
         max_min=690),
     "Pantalla → cámara (muy robusto, lento)": dict(
         res="1920x1080", fps=15, rep=3, grid="1 (1×1)", mp=12, version=0, ecc="Q", quiet=4, parity=5, crf=16,
@@ -510,12 +518,13 @@ class EncodeSettings:
     parity: int = 10
     interleave: int = 4         # I: grupos Reed-Solomon intercalados (ráfaga recuperable = I × m bloques)
     crf: int = 16
-    preset: str = "veryfast"
+    preset: str = "turbo"
     codec: str = "libx264"
     max_min: float = 0
     lead_s: float = 2.0
     meta_every_s: float = 5.0
     workers: int = max(1, CPU - 1)
+    compress: bool = False      # comprimir (gzip) antes de codificar, si el archivo se achica
 
 
 @dataclass
@@ -608,14 +617,170 @@ def block_location(meta, idx):
 
 
 # --------------------------------------------------------------------------------------
+# Geometría: dónde cae cada QR (la comparten el codificador y el lector rápido)
+# --------------------------------------------------------------------------------------
+def align_step(W, H, mp, align=True):
+    """Múltiplo de píxeles en el que arranca cada QR. Si el módulo divide justo la imagen se usa el propio módulo
+    (8 px = bloque del códec); así la imagen se puede armar y leer con 1 píxel por módulo."""
+    if not align:
+        return 1
+    return mp if W % mp == 0 and H % mp == 0 else 8
+
+
+def cell_origins(W, H, cols, rows, size, step):
+    """Esquina superior izquierda de cada QR de 'size' px, en orden de lectura."""
+    cw, ch = W // cols, H // rows
+    out = []
+    for r in range(rows):
+        for c in range(cols):
+            x, y = c * cw + (cw - size) // 2, r * ch + (ch - size) // 2
+            out.append((x - x % step, y - y % step))
+    return out
+
+
+def fast_layout(meta):
+    """Con los metadatos del video: tamaño reducido (1 píxel por módulo) y posición de cada QR.
+    None si la geometría no lo permite (se usa el lector completo)."""
+    try:
+        cols, rows = meta["grid"]
+        mp, ver = int(meta["mp"]), int(meta["ver"])
+        n = 17 + 4 * ver
+        if meta.get("W"):
+            sizes = [(int(meta["W"]), int(meta["H"]), int(meta.get("st", 8)))]
+        else:     # videos de versiones anteriores: no guardaban la resolución; se deduce de la versión del QR
+            sizes = [(W, H, 8) for W, H in RESOLUTIONS.values()
+                     if fit_version(EncodeSettings(width=W, height=H, cols=cols, rows=rows, module_px=mp)) == ver]
+        for W, H, step in sizes:
+            org = cell_origins(W, H, cols, rows, n * mp, step)
+            g = math.gcd(mp, W, H, *[v for xy in org for v in xy])
+            if g < 3:
+                continue
+            return {"w": W // g, "h": H // g, "k": mp // g, "n": n, "cells": [(x // g, y // g) for x, y in org]}
+    except Exception:
+        pass
+    return None
+
+
+# --------------------------------------------------------------------------------------
+# Elección automática del codificador y del decodificador de video
+# --------------------------------------------------------------------------------------
+# x264 "turbo": lo más rápido de x264, pero con transformada 8×8 y CABAC (cada módulo es un bloque 8×8 liso):
+# ~2,5 veces más rápido que "veryfast" con un archivo apenas más grande.
+X264_TURBO = ["-preset", "ultrafast", "-x264-params", "8x8dct=1:cabac=1"]
+
+
+def codec_args(codec, crf, preset="turbo"):
+    q = str(int(crf))
+    if codec == "h264_nvenc":
+        return ["-c:v", codec, "-preset", "p2", "-rc", "constqp", "-qp", q, "-profile:v", "high"]
+    if codec == "h264_qsv":
+        return ["-c:v", codec, "-preset", "veryfast", "-global_quality", q]
+    if codec == "h264_amf":
+        return ["-c:v", codec, "-quality", "speed", "-rc", "cqp", "-qp_i", q, "-qp_p", q]
+    if codec == "h264_videotoolbox":
+        return ["-c:v", codec, "-q:v", str(max(40, 100 - 2 * int(crf)))]
+    return ["-c:v", "libx264", *(X264_TURBO if preset == "turbo" else ["-preset", preset]), "-crf", q]
+
+
+HW_NAMES = {"libx264": "procesador (x264 turbo)", "h264_nvenc": "placa NVIDIA (NVENC)",
+            "h264_qsv": "gráfica Intel (Quick Sync)", "h264_amf": "gráfica AMD (AMF)",
+            "h264_videotoolbox": "Mac (VideoToolbox)"}
+_BEST_ENC = {}
+
+
+def best_encoder(W, H, fps):
+    """Prueba en esta PC los codificadores disponibles con un QR real y elige el más rápido que se lea bien.
+    Sirve también para las gráficas integradas de Intel/AMD, no solo para las placas dedicadas."""
+    key = (W, H)
+    if key in _BEST_ENC:
+        return _BEST_ENC[key]
+    n_frames, g = 45, 8
+    txt = "PRUEBA:" + "0123456789ABCDEF" * 30
+    qr = make_qr_matrix(txt, "M", 20)
+    small = np.full((n_frames, H // g, W // g), 255, np.uint8)
+    rng = np.random.default_rng(1)
+    for i in range(n_frames):
+        small[i, 4:4 + qr.shape[0], 4:4 + qr.shape[0]] = qr
+        small[i, 4:H // g - 4, 8 + qr.shape[0]:W // g - 4] = rng.integers(
+            0, 2, (H // g - 8, W // g - 12 - qr.shape[0]), dtype=np.uint8) * 255
+    raw, best = small.tobytes(), ("libx264", 1e9)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    for codec in ["libx264"] + [e for e in available_encoders() if e in HW_NAMES and e != "libx264"]:
+        out = TMP_DIR / f"prueba_{codec}.mp4"
+        cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
+               "-s", f"{W // g}x{H // g}", "-framerate", str(fps), "-i", "-",
+               "-vf", f"format=yuv420p,scale={W}:{H}:flags=neighbor", *codec_args(codec, 16), str(out)]
+        try:
+            t = time.perf_counter()
+            r = subprocess.run(cmd, input=raw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40,
+                               creationflags=NO_WINDOW)
+            t = time.perf_counter() - t
+            if r.returncode == 0 and (codec == "libx264" or t < best[1] * 0.9):
+                _, fr = iter_video_frames(out, small=(W // g, H // g))
+                frs = list(fr)
+                f = frs[-1] if frs else None
+                if f is not None and any(x == txt for x, _ in zx_read(
+                        cv2.resize(f[:qr.shape[0] + 8, :qr.shape[0] + 8], None, fx=3, fy=3,
+                                   interpolation=cv2.INTER_NEAREST))):
+                    best = (codec, t)
+        except Exception:
+            pass
+        finally:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+    _BEST_ENC[key] = best[0]
+    return best[0]
+
+
+_HWACCELS = None
+
+
+def pick_hwaccel(path, dur):
+    """¿Conviene que la gráfica (dedicada o integrada) descomprima el video? Se cronometran 2 s de cada forma."""
+    global _HWACCELS
+    if dur < 60:
+        return None
+    if _HWACCELS is None:
+        try:
+            out = subprocess.run([ffmpeg_exe(), "-hide_banner", "-hwaccels"], capture_output=True, text=True,
+                                 creationflags=NO_WINDOW).stdout.split()
+            pref = ("d3d11va", "dxva2") if IS_WINDOWS else (("videotoolbox",) if sys.platform == "darwin"
+                                                            else ("vaapi",))
+            _HWACCELS = [h for h in ("cuda",) + pref if h in out]
+        except Exception:
+            _HWACCELS = []
+
+    def clock(hw):
+        cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", *(["-hwaccel", hw] if hw else []),
+               "-ss", str(dur / 2), "-t", "2", "-i", str(path), "-map", "0:v:0",
+               "-vf", "scale=240:-2:flags=area", "-f", "null", "-"]
+        try:
+            t = time.perf_counter()
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
+                               creationflags=NO_WINDOW)
+            return time.perf_counter() - t if r.returncode == 0 and not r.stderr else 1e9
+        except Exception:
+            return 1e9
+    best, tb = None, clock(None) * 0.85 if _HWACCELS else 0
+    for hw in _HWACCELS:
+        t = clock(hw)
+        if t < tb:
+            best, tb = hw, t
+    return best
+
+
+# --------------------------------------------------------------------------------------
 # Escritor de video (pipe hacia FFmpeg, con división en partes)
 # --------------------------------------------------------------------------------------
 class FFmpegWriter:
-    def __init__(self, base_path: Path, s: EncodeSettings, fpp: int, n_parts: int):
+    def __init__(self, base_path: Path, s: EncodeSettings, fpp: int, n_parts: int, scale: int = 1):
         self.base = base_path
         self.s = s
         self.fpp = fpp
         self.n_parts = n_parts
+        self.scale = scale       # los cuadros llegan reducidos y FFmpeg los agranda (mucho menos para mover)
         self.part = 0
         self.in_part = 0
         self.proc = None
@@ -633,21 +798,20 @@ class FFmpegWriter:
         self.in_part = 0
         path = self._path_for(self.part)
         self.paths.append(str(path))
-        vf = []
+        g = self.scale
+        vf = ["format=yuv420p"]
+        if g > 1:
+            vf.append(f"scale={s.width}:{s.height}:flags=neighbor")
         if s.rep > 1:
             vf.append(f"fps={s.fps}")          # repite cada QR 'rep' veces sin re-enviar píxeles
-        vf.append("format=yuv420p")
         cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
-               "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{s.width}x{s.height}",
+               "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{s.width // g}x{s.height // g}",
                "-framerate", f"{s.fps}/{s.rep}", "-i", "-", "-vf", ",".join(vf)]
-        if s.codec == "h264_nvenc":
-            cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", str(s.crf), "-profile:v", "high"]
-        else:
-            cmd += ["-c:v", "libx264", "-preset", s.preset, "-crf", str(s.crf), "-profile:v", "high"]
+        cmd += codec_args(s.codec, s.crf, s.preset)
         cmd += ["-g", str(int(s.fps * 2)), "-r", str(s.fps), "-movflags", "+faststart", str(path)]
         self.logf = open(str(path) + ".log", "w+", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.logf,
-                                     creationflags=NO_WINDOW, bufsize=s.width * s.height * 4)
+                                     creationflags=NO_WINDOW, bufsize=max(1 << 20, 4 * s.width * s.height // (g * g)))
 
     def _close_current(self, check=True):
         if not self.proc:
@@ -681,7 +845,7 @@ class FFmpegWriter:
             log = self.logf.read()
             hint = ""
             if "nvenc" in log.lower() or "cuda" in log.lower():
-                hint = "\n➜ NVENC no disponible: elegí 'libx264 (CPU)'."
+                hint = "\n➜ NVENC no disponible: elegí «Automático» o «libx264 (CPU)»."
             raise RuntimeError(f"FFmpeg se cerró inesperadamente:\n{log[-1500:]}{hint}")
         self.in_part += 1
 
@@ -710,35 +874,36 @@ class FrameComposer:
 
     def __init__(self, s: EncodeSettings, data_version: int):
         self.s = s
-        self.cw = s.width // s.cols
-        self.ch = s.height // s.rows
         self.data_n = 17 + 4 * data_version
-        self.blank = np.full((s.height, s.width), 255, dtype=np.uint8)
+        self.step = align_step(s.width, s.height, int(s.module_px), s.align)
+        # Los cuadros se arman reducidos 'g' veces (1 píxel por módulo si está alineado)
+        self.g = self.step if s.width % self.step == 0 and s.height % self.step == 0 \
+            and int(s.module_px) % self.step == 0 else 1
+        self.blank = np.full((s.height // self.g, s.width // self.g), 255, dtype=np.uint8)
 
     def _scale(self, n):
         if n == self.data_n:
             return int(self.s.module_px)
-        sc = min(self.cw, self.ch) // (n + 2 * self.s.quiet)      # QR de metadatos: lo más grande posible
-        if self.s.align and sc >= 8:
-            sc -= sc % 8
+        s = self.s
+        sc = min(s.width // s.cols, s.height // s.rows) // (n + 2 * s.quiet)   # metadatos: lo más grande posible
+        if s.align and sc >= self.step:
+            sc -= sc % self.step
+        if self.g > 1:
+            sc = max(self.g, sc - sc % self.g)
         return max(1, sc)
 
     def compose(self, mats):
+        s, g = self.s, self.g
         canvas = self.blank.copy()
         for k, m in enumerate(mats):
             if m is None:
                 continue
-            r, c = divmod(k, self.s.cols)
-            n = m.shape[0]
-            sc = self._scale(n)
-            size = n * sc
-            big = cv2.resize(m, (size, size), interpolation=cv2.INTER_NEAREST)
-            x0 = c * self.cw + (self.cw - size) // 2
-            y0 = r * self.ch + (self.ch - size) // 2
-            if self.s.align:
-                x0 -= x0 % 8
-                y0 -= y0 % 8
-            canvas[y0:y0 + size, x0:x0 + size] = big
+            sc = self._scale(m.shape[0])
+            size = m.shape[0] * sc
+            x0, y0 = cell_origins(s.width, s.height, s.cols, s.rows, size, self.step)[k]
+            z = size // g
+            big = m if sc == g else cv2.resize(m, (z, z), interpolation=cv2.INTER_NEAREST)
+            canvas[y0 // g:y0 // g + z, x0 // g:x0 // g + z] = big
         return canvas
 
 
@@ -777,14 +942,94 @@ def open_folder(path):
         print(f"[Decodificador] No pude abrir {path}: {e}")
 
 
+def compress_ratio(path):
+    """Estima cuánto se achicaría el archivo comprimiendo 4 muestras (instantáneo aunque pese muchos GB)."""
+    size, inn, out = os.path.getsize(path), 0, 0
+    with open(path, "rb") as f:
+        for i in range(4):
+            f.seek(max(0, (size - 262144) * i // 3))
+            b = f.read(262144)
+            inn += len(b)
+            out += len(zlib.compress(b, 6))
+    return out / max(1, inn)
+
+
+def gzip_file(src, dst):
+    """Generador: comprime a gzip por bloques y va devolviendo el avance (0-1). Siempre da los mismos bytes
+    (sin fecha ni nombre), para que un reenvío parcial coincida con el video original."""
+    size, done = os.path.getsize(src), 0
+    c = zlib.compressobj(6, zlib.DEFLATED, 31)
+    with open(src, "rb") as f, open(dst, "wb") as o:
+        while True:
+            b = f.read(4 << 20)
+            if not b:
+                break
+            o.write(c.compress(b))
+            done += len(b)
+            yield done / max(1, size)
+        o.write(c.flush())
+
+
+def gunzip_file(src, dst, expected):
+    """Descomprime por bloques; no escribe más de lo que declararon los metadatos."""
+    d, n = zlib.decompressobj(31), 0
+    with open(src, "rb") as f, open(dst, "wb") as o:
+        while not d.eof:
+            b = d.unconsumed_tail or f.read(1 << 20)
+            if not b:
+                break
+            out = d.decompress(b, 8 << 20)
+            n += len(out)
+            if n > expected:
+                raise ValueError("el contenido descomprimido es más grande que lo declarado")
+            o.write(out)
+    if not d.eof or n != expected:
+        raise ValueError("el archivo comprimido está incompleto")
+
+
 def encode_file(src_path, s: EncodeSettings, subset_spec=""):
-    """Generador: codifica 'src_path' en video(s) QR. Va devolviendo (estado_md, [videos], preview)."""
+    """Generador: codifica 'src_path' en video(s) QR. Va devolviendo (estado_md, [videos], preview).
+    Si conviene, comprime antes: menos bytes = video más corto = todo más rápido, en las dos puntas."""
     ENC_CANCEL.clear()
     src_path = str(src_path)
-    size = os.path.getsize(src_path)
-    if size == 0:
+    if os.path.getsize(src_path) == 0:
         raise ValueError("El archivo está vacío.")
-    name = os.path.basename(src_path)
+    m = re.match(r"^\s*QRV:([0-9A-F]{8}):(\d+):", subset_spec or "")
+    gz = TMP_DIR / f"{os.getpid()}_{int(time.time() * 1000)}.gz"
+    try:
+        raw = (src_path, None)
+        options = [raw]
+        if (s.compress or m) and compress_ratio(src_path) < 0.92:
+            TMP_DIR.mkdir(parents=True, exist_ok=True)
+            last = 0.0
+            for fr in gzip_file(src_path, gz):
+                if ENC_CANCEL.is_set():
+                    yield "⛔ **Cancelado.**", [], None
+                    return
+                if time.time() - last > 0.7:
+                    last = time.time()
+                    yield f"⏳ **Comprimiendo para que el video sea más corto:** {100 * fr:.0f} %", [], None
+            packed = (str(gz), {"n": os.path.basename(src_path)[-120:], "s": os.path.getsize(src_path)})
+            options = [packed, raw] if s.compress else [raw, packed]
+        if m and len(options) > 1:       # reenvío: usar la misma versión (comprimida o no) que el video original
+            for path, z in options:
+                if make_fid(sha256_file(path), int(m.group(2))) == m.group(1):
+                    options = [(path, z)]
+                    break
+        yield from _encode(options[0][0], s, subset_spec, options[0][1])
+    finally:
+        try:
+            os.remove(gz)
+        except OSError:
+            pass
+
+
+def _encode(src_path, s: EncodeSettings, subset_spec, z):
+    size = os.path.getsize(src_path)
+    name = z["n"] + ".gz" if z else os.path.basename(src_path)
+    if s.codec == "auto":
+        yield "⏳ **Probando qué codificador es más rápido en esta PC…**", [], None
+        s = replace(s, codec=best_encoder(s.width, s.height, s.fps))
 
     # --- Reenvío parcial: "QRV:<FID>:<CB>:<rangos>" o solo rangos ---
     forced_cb, want_fid, subset = None, None, None
@@ -829,15 +1074,20 @@ def encode_file(src_path, s: EncodeSettings, subset_spec=""):
         "fps": s.fps, "rep": s.rep,
         "cols": plan.per_frame, "grid": [s.cols, s.rows], "mp": s.module_px,
         "K": plan.K, "lead": plan.lead, "fpp": plan.fpp, "subset": bool(subset),
+        "W": s.width, "H": s.height, "st": align_step(s.width, s.height, int(s.module_px), s.align),
     }
+    if z:
+        meta["z"] = z        # viaja comprimido: el receptor lo descomprime solo
     mtxt = meta_text(fid, meta)
     meta_item = ("M", mtxt)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    stem = re.sub(r"[^\w\-.]+", "_", Path(name).stem)[:60] or "archivo"
+    stem = re.sub(r"[^\w\-.]+", "_", Path(z["n"] if z else name).stem)[:60] or "archivo"
     base = OUT_DIR / f"{stem}_{'reenvio_' if subset else ''}qr_{stamp}.mp4"
 
-    info = (f"**Archivo:** `{name}` · {human_bytes(size)}  \n"
+    shown = f"`{z['n']}` · {human_bytes(z['s'])} → **{human_bytes(size)} comprimido**" if z else \
+        f"`{name}` · {human_bytes(size)}"
+    info = (f"**Archivo:** {shown}  \n**Codificador:** {HW_NAMES.get(s.codec, s.codec)}  \n"
             f"**SHA-256:** `{sha}`  \n**ID de transferencia:** `{fid}`  \n"
             f"**Bloques:** {plan.total:,} de {plan.cb} B · QR versión {plan.version}-{s.ecc} · "
             f"{plan.module_px} px por módulo  \n"
@@ -902,7 +1152,7 @@ def encode_file(src_path, s: EncodeSettings, subset_spec=""):
             yield [meta_item] * cols, 0
 
     composer = FrameComposer(s, plan.version)
-    writer = FFmpegWriter(base, s, plan.fpp, plan.parts)
+    writer = FFmpegWriter(base, s, plan.fpp, plan.parts, composer.g)
     n_data_total = len(subset) if subset else plan.total
     done_data = 0
     frames_out = 0
@@ -923,7 +1173,7 @@ def encode_file(src_path, s: EncodeSettings, subset_spec=""):
         done_data += nd
         if preview_path is None and nd > 0:
             preview_path = str(base.with_suffix(".preview.png"))
-            cv2.imwrite(preview_path, frame)
+            cv2.imwrite(preview_path, cv2.resize(frame, (s.width, s.height), interpolation=cv2.INTER_NEAREST))
 
     def status():
         el = time.time() - t_enc
@@ -1046,6 +1296,28 @@ def decode_job(frames, expected, rotate=False):
         if it is not None:
             items.append(it)
     return items, [p for p in found.values() if p], len(found)
+
+
+def fast_job(frames, lay):
+    """Lector rápido: los cuadros ya vienen con 1 píxel por módulo y se sabe dónde está cada QR, así que no hay
+    nada que buscar. ~8 veces menos trabajo por QR que analizar la imagen entera."""
+    n, k = lay["n"], lay["k"]
+    items = []
+    for x, y in lay["cells"]:
+        for fr in frames:
+            c = fr[y:y + n * k, x:x + n * k]
+            if k > 1:
+                c = cv2.resize(c, (n, n), interpolation=cv2.INTER_AREA)
+            m = np.full((n + 8, n + 8), 255, np.uint8)
+            m[4:-4, 4:-4] = np.where(c > 127, 255, 0)
+            m = m.repeat(2, 0).repeat(2, 1)
+            r = zxingcpp.read_barcodes(m, formats=zxingcpp.BarcodeFormat.QRCode, is_pure=True, try_rotate=False,
+                                       try_invert=False, try_downscale=False)
+            it = parse_qr_text(r[0].text) if r else None
+            if it is not None and it[0] != "X":
+                items.append(it)
+                break
+    return items, [], len(items)
 
 
 # --------------------------------------------------------------------------------------
@@ -1386,6 +1658,19 @@ class Session:
                 except Exception:
                     pass
             self.done_path = str(dest)
+            z = (self.meta or {}).get("z")
+            if z and self.verified:              # viajó comprimido: devolverlo a su forma original
+                final = _unique_path(RECV_DIR, _safe_name(z.get("n")))
+                try:
+                    gunzip_file(dest, final, int(z["s"]))
+                    os.remove(dest)
+                    self.done_path = str(final)
+                except Exception as e:
+                    final.unlink(missing_ok=True)
+                    self.message = f"⚠️ Llegó bien, pero no pude descomprimirlo ({e}). Quedó como .gz."
+                    self.version += 1
+                    self.save(force=True)
+                    return True, self.done_path
             self.message = ("✅ Archivo reconstruido y **SHA-256 verificado**." if self.verified else
                             "⚠️ Archivo reconstruido, pero no llegaron los metadatos: no se pudo verificar el SHA-256.")
             self.version += 1
@@ -1482,19 +1767,23 @@ def probe_video(path):
     return W, H, fps, dur
 
 
-def iter_video_frames(path, max_h=None):
+def iter_video_frames(path, max_h=None, small=None, ss=0.0, t=None, hw=None):
+    """Fotogramas en gris. small=(w, h): FFmpeg los entrega ya reducidos (lector rápido). ss/t: solo ese tramo."""
     W, H, fps, dur = probe_video(path)
-    if max_h and H > max_h:
+    vf = []
+    if small:
+        W, H = small
+        vf = ["-vf", f"scale={W}:{H}:flags=area,format=gray"]
+    elif max_h and H > max_h:
         w2 = int(round(W * max_h / H / 2)) * 2
         W, H = w2, max_h
         vf = ["-vf", f"scale={W}:{H}:flags=area"]
-    else:
-        vf = []
     sync = ["-fps_mode", "passthrough"] if ffmpeg_major() >= 5 else ["-vsync", "0"]
-    cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-i", str(path), "-map", "0:v:0", *sync, *vf,
-           "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    cut = (["-ss", f"{ss:.3f}"] if ss else []) + (["-t", f"{t:.3f}"] if t else [])
+    cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", *(["-hwaccel", hw] if hw else []), *cut,
+           "-i", str(path), "-map", "0:v:0", *sync, *vf, "-f", "rawvideo", "-pix_fmt", "gray", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
-                            bufsize=W * H * 4)
+                            bufsize=max(1 << 20, W * H * 4))
     n = W * H
 
     def gen():
@@ -1516,79 +1805,162 @@ SCENE_THRESHOLD = 12.0   # diferencia media (miniatura 1/8) para considerar que 
 MAX_SCENE = 6
 
 
+def _find_layout(path, mgr):
+    """Busca los metadatos en los primeros segundos y devuelve la geometría para el lector rápido (o None).
+    Las partes 2, 3… no empiezan con metadatos: alcanza con reconocer a qué recepción pertenecen."""
+    if zxingcpp is None:
+        return None
+    (_, _, fps, _), frames = iter_video_frames(path, t=6.5)
+    step = max(1, int(fps / 5))
+    try:
+        for i, fr in enumerate(frames):
+            if i % step or DEC_CANCEL.is_set():
+                continue
+            for it in decode_job([fr], 1)[0]:
+                mgr.ingest(it)
+                s = mgr.sessions.get(it[1])
+                if s and s.meta:
+                    return fast_layout(s.meta)
+    finally:
+        frames.close()
+    return None
+
+
+def _read_pass(path, frames, info, job, expected, workers, reg, stat, title, small, give_up=0):
+    """Una pasada de lectura. 'job(cuadros, esperados)' lee una escena (el mismo QR repetido).
+    give_up: si tras esa cantidad de cuadros no se leyó ningún bloque, abandona (stat['hits'] queda en 0)."""
+    mgr = MANAGER
+    W, H, fps, est = info
+    est = max(1, est)
+    t0, last_y = time.time(), 0.0
+    nf = qr_ok = 0
+    new0 = stat["new"]
+    pending = deque()
+    scene, prev = [], None
+
+    def submit(sc):
+        cand = [sc[-1]] + ([sc[len(sc) // 2]] if len(sc) >= 3 else []) + ([sc[0]] if len(sc) >= 2 else [])
+        pending.append(ex.submit(job, cand, expected()))
+
+    def consume(fut):
+        nonlocal qr_ok
+        items, _, n = fut.result()
+        qr_ok += n
+        stat["max"] = max(stat["max"], n)
+        for it in items:
+            if it[0] in "DP":
+                stat["hits"] += 1
+            if it[0] == "D" and stat.get("part") is None:
+                s = mgr.sessions.get(it[1])
+                loc = block_location(s.meta, it[2]) if s and s.meta else None
+                if loc:
+                    stat["part"], stat["fid"] = loc[0], it[1]
+            if it[0] == "D":
+                stat["fid"] = it[1]
+            if mgr.ingest(it):
+                stat["new"] += 1
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for fr in frames:
+            if DEC_CANCEL.is_set() or (give_up and nf >= give_up and not stat["hits"]):
+                break
+            nf += 1
+            th = fr if small else cv2.resize(fr, (max(8, W // 8), max(8, H // 8)), interpolation=cv2.INTER_AREA)
+            if scene and (len(scene) >= MAX_SCENE or cv2.absdiff(th, prev).mean() > SCENE_THRESHOLD):
+                submit(scene)
+                scene = []
+            scene.append(fr)
+            prev = th
+            while len(pending) >= workers + 2:
+                consume(pending.popleft())
+            reg.paso()
+            if time.time() - last_y > 0.8:
+                last_y = time.time()
+                el = max(1e-6, time.time() - t0)
+                left = max(0, est - nf) / max(1e-6, nf / el)
+                yield (f"🎞️ {title}  \nAvance: {min(100, 100 * nf / est):.1f} % · **{nf / el / max(1, fps):.1f}× la "
+                       f"velocidad del video** · restante ≈ {human_time(left)} · QR leídos: {qr_ok:,} · "
+                       f"bloques nuevos: {stat['new'] - new0:,}" + (f"  \n🌡 {reg.texto()}" if reg.texto() else ""))
+        if scene and not DEC_CANCEL.is_set():
+            submit(scene)
+        while pending:
+            consume(pending.popleft())
+    frames.close()              # corta FFmpeg si se canceló a mitad de camino
+    stat["nf"] += nf
+    stat["qr"] += qr_ok
+
+
+def _slow_windows(s, part, dur):
+    """Tramos [(inicio, duración)] de esta parte donde faltan bloques que la paridad no puede recuperar."""
+    miss = s.missing()
+    groups, _ = s.recoverable_info()
+    if groups:
+        bad = np.ones(rs_group_count(s.rs, s.total), bool)
+        bad[groups] = False
+        miss = miss[bad[s.group_of(miss)]]
+    wins = []
+    for idx in miss.tolist():
+        loc = block_location(s.meta, idx)
+        if not loc or loc[0] != part:
+            continue
+        a, b = max(0.0, loc[1] - 0.7), loc[1] + 0.9
+        if wins and a <= wins[-1][1] + 1.0:
+            wins[-1][1] = max(b, wins[-1][1])
+        else:
+            wins.append([a, b])
+    if sum(b - a for a, b in wins) > 0.5 * dur or len(wins) > 200:
+        return [(0.0, None)]
+    return [(a, b - a) for a, b in wins]
+
+
 def decode_videos(paths, max_h=None, workers=None):
-    """Generador: lee uno o varios videos y va devolviendo el estado (texto)."""
+    """Generador: lee uno o varios videos y va devolviendo el estado (texto).
+    1) Lector rápido: FFmpeg entrega el video ya reducido a 1 píxel por módulo.
+    2) Solo si después de la paridad siguen faltando bloques, relee esos tramos con el lector completo."""
     DEC_CANCEL.clear()
     mgr = MANAGER
     workers = max(1, int(workers or CPU))
-    window = workers + 2
     reg = Regulador()
     for vi, path in enumerate(paths, 1):
-        (W, H, fps, dur), frames = iter_video_frames(path, max_h)
-        est_frames = int(dur * fps) or 1
         t0 = time.time()
-        nf = qr_ok = new_blocks = scenes = 0
-        max_seen = 1
-        pending = deque()
-        scene, prev = [], None
-        last_y = 0.0
-
-        def submit(sc):
-            nonlocal scenes
-            scenes += 1
-            cand = [sc[-1]]
-            if len(sc) >= 3:
-                cand.append(sc[len(sc) // 2])
-            if len(sc) >= 2:
-                cand.append(sc[0])
-            exp = max(mgr.expected_codes(1), max_seen)
-            pending.append(ex.submit(decode_job, cand, exp, False))
-
-        def consume(fut):
-            nonlocal qr_ok, new_blocks, max_seen
-            items, _, n = fut.result()
-            qr_ok += n
-            max_seen = max(max_seen, n)
-            for it in items:
-                if mgr.ingest(it):
-                    new_blocks += 1
-
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for fr in frames:
-                if DEC_CANCEL.is_set():
-                    break
-                nf += 1
-                thumb = cv2.resize(fr, (max(8, W // 8), max(8, H // 8)), interpolation=cv2.INTER_AREA)
-                if scene and (cv2.absdiff(thumb, prev).mean() > SCENE_THRESHOLD or len(scene) >= MAX_SCENE):
-                    submit(scene)
-                    scene = []
-                scene.append(fr)
-                prev = thumb
-                while len(pending) >= window:
-                    consume(pending.popleft())
-                reg.paso()
-                if time.time() - last_y > 0.8:
-                    last_y = time.time()
-                    el = time.time() - t0
-                    yield (f"🎞️ **Video {vi}/{len(paths)}:** `{os.path.basename(str(path))}` ({W}x{H}, {fps:.0f} fps)  \n"
-                           f"Fotogramas: {nf:,}/{est_frames:,} ({100 * nf / est_frames:.1f} %) · "
-                           f"{nf / max(el, 1e-6):.0f} fps de análisis · QR leídos: {qr_ok:,} · "
-                           f"bloques nuevos: {new_blocks:,}" + (f"  \n🌡 {reg.texto()}" if reg.texto() else ""))
-            if scene and not DEC_CANCEL.is_set():
-                submit(scene)
-            while pending:
-                consume(pending.popleft())
-        frames.close()          # corta FFmpeg si se canceló a mitad de camino
+        W, H, fps, dur = probe_video(path)
+        name = f"**Video {vi}/{len(paths)}:** `{os.path.basename(str(path))}` ({W}x{H}, {fps:.0f} fps)"
+        stat = {"nf": 0, "qr": 0, "new": 0, "hits": 0, "max": 1, "part": None, "fid": None}
+        full_expected = lambda: max(mgr.expected_codes(1), stat["max"])     # noqa: E731
+        yield f"🎞️ {name}  \nPreparando la lectura…"
+        lay = _find_layout(path, mgr)
+        hw = pick_hwaccel(path, dur)
+        how = " · con aceleración gráfica" if hw else ""
+        if lay:
+            info, frames = iter_video_frames(path, small=(lay["w"], lay["h"]), hw=hw)
+            yield from _read_pass(path, frames, (lay["w"], lay["h"], fps, int(dur * fps)),
+                                  lambda fr, _e: fast_job(fr, lay), lambda: 0, workers, reg, stat,
+                                  name + " · ⚡ lectura rápida" + how, True, give_up=int(fps * 10))
+        if not stat["hits"] and not DEC_CANCEL.is_set():
+            windows = [(0.0, None)]                         # geometría desconocida: lector completo
+        else:
+            windows = []
+            s = mgr.sessions.get(stat["fid"])
+            if s and s.meta and not s.done_path and not DEC_CANCEL.is_set():
+                if len(s.missing()) > s.recoverable_info()[1]:
+                    windows = [(0.0, None)] if s.meta.get("subset") else _slow_windows(s, stat["part"], dur)
+        for a, d in windows:
+            if DEC_CANCEL.is_set():
+                break
+            info, frames = iter_video_frames(path, max_h, ss=a, t=d, hw=hw)
+            yield from _read_pass(path, frames, (info[0], info[1], fps, int((d or dur) * fps)), decode_job,
+                                  full_expected, workers, reg, stat,
+                                  name + (f" · repasando {human_time(a)}" if d else " · lectura completa") + how, False)
         if DEC_CANCEL.is_set():
             yield "⛔ Lectura cancelada (lo recibido quedó guardado en la sesión)."
             break
-        if nf == 0:
+        if stat["nf"] == 0:
             yield (f"❌ **Video {vi}/{len(paths)} terminado** sin fotogramas: FFmpeg no pudo decodificar "
                    f"`{os.path.basename(str(path))}` (¿códec AV1 sin soporte? Bajalo en H.264/VP9, ver README).")
             continue
-        el = time.time() - t0
-        yield (f"🎞️ **Video {vi}/{len(paths)} terminado** en {human_time(el)} · {nf:,} fotogramas · "
-               f"QR leídos: {qr_ok:,} · bloques nuevos: {new_blocks:,}")
+        el = max(1e-6, time.time() - t0)
+        yield (f"🎞️ **Video {vi}/{len(paths)} terminado** en {human_time(el)} ({dur / el:.1f}× la velocidad del "
+               f"video) · QR leídos: {stat['qr']:,} · bloques nuevos: {stat['new']:,}")
     for s in list(mgr.sessions.values()):
         s.save(force=True)
 
@@ -1835,7 +2207,8 @@ def available_encoders():
         try:
             out = subprocess.run([ffmpeg_exe(), "-hide_banner", "-encoders"], capture_output=True, text=True,
                                  errors="replace", creationflags=NO_WINDOW).stdout
-            _ENCODERS = [e for e in ("libx264", "h264_nvenc", "libvpx-vp9") if re.search(rf"\s{e}\s", out)]
+            _ENCODERS = [e for e in ("libx264", "h264_nvenc", "h264_qsv", "h264_amf",
+                                         "h264_videotoolbox") if re.search(rf"\s{e}\s", out)]
         except Exception:
             _ENCODERS = []
     return _ENCODERS
@@ -1946,15 +2319,15 @@ def build_ui():
         return {}
 
     def settings_from(res, fps, rep, grid, mp, align, version, ecc, quiet, parity, interleave, crf, preset, codec,
-                      max_min, workers):
+                      max_min, workers, compress=True):
         W, H = RESOLUTIONS.get(res, (1920, 1080))
         c, r = GRIDS.get(grid, (2, 1))
         return EncodeSettings(width=W, height=H, fps=int(fps), rep=int(rep), cols=c, rows=r, module_px=int(mp),
                               align=bool(align), version=int(version or 0),
                               ecc=str(ecc), quiet=int(quiet), parity=int(parity), interleave=int(interleave),
                               crf=int(crf), preset=str(preset),
-                              codec="h264_nvenc" if "nvenc" in str(codec) else "libx264",
-                              max_min=float(max_min or 0), workers=int(workers))
+                              codec="h264_nvenc" if "nvenc" in str(codec) else "libx264" if "libx264" in str(codec)
+                              else "auto", max_min=float(max_min or 0), workers=int(workers), compress=bool(compress))
 
     def pick_source(file_obj, path_txt):
         p = (path_txt or "").strip().strip('"')
@@ -1978,6 +2351,11 @@ def build_ui():
         else:
             size = os.path.getsize(src)
             head = f"**{os.path.basename(src)}** · {human_bytes(size)}  \n"
+        if src and s.compress and not (subset or "").strip():
+            q = compress_ratio(src)
+            if q < 0.92:
+                size = max(1, int(size * q))
+                head += f"Comprimido viaja como ≈ **{human_bytes(size)}** ({100 * (1 - q):.0f} % menos)  \n"
         try:
             forced, n_sub = None, None
             spec = (subset or "").strip()
@@ -1994,6 +2372,9 @@ def build_ui():
         if p.module_px % 8 or not s.align:
             warn = ("\n\n⚠️ Para YouTube usá **8 o 16 px por módulo alineados**: con otros valores la "
                     "recompresión rompe los QR mucho antes (en las pruebas, 6 px → 10 % leído; 8 px → 100 %).")
+        elif s.rep == 1:
+            warn = ("\n\n⚡ **Turbo:** un QR distinto en cada cuadro. Descargalo o miralo en **1080p o más** (no en 720p)"
+                    " y esperá a que YouTube termine de procesar la calidad alta. Si faltan bloques, usá el perfil normal.")
         if p.parts == 1 and p.duration_s > 12 * 3600 - 60:
             warn += "\n\n⚠️ Supera las 12 h que permite YouTube: poné «Máx. minutos por video» en 690."
         return (head +
@@ -2211,13 +2592,17 @@ def build_ui():
                         with gr.Row():
                             crf = gr.Slider(0, 30, value=P["crf"], step=1, label="Calidad CRF/QP (menor = mejor)")
                         with gr.Row():
-                            preset = gr.Dropdown(["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"],
-                                                 value="veryfast", label="Preset x264")
-                            codec = gr.Radio(["libx264 (CPU)", "h264_nvenc (GPU NVIDIA)"], value="libx264 (CPU)",
+                            preset = gr.Dropdown(["turbo", "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"],
+                                                 value="turbo", label="Preset x264")
+                            codec = gr.Radio(["Automático (el más rápido de esta PC)", "libx264 (CPU)",
+                                              "h264_nvenc (GPU NVIDIA)"],
+                                             value="Automático (el más rápido de esta PC)",
                                              label="Codificador")
                             max_min = gr.Number(value=P["max_min"], label="Máx. minutos por video (0 = sin límite)")
                             workers = gr.Slider(1, max(1, CPU), value=max(1, CPU - 1), step=1,
                                                 label="Procesos en paralelo")
+                    compress = gr.Checkbox(value=True, label="Comprimir antes si el archivo se achica "
+                                           "(video más corto; no cambia nada en ZIP, fotos o videos)")
                     subset = gr.Textbox(label="Reenviar SOLO bloques faltantes (opcional)", lines=2,
                                         placeholder="Pegá acá el código QRV:… que te da el receptor, o rangos tipo 120-140,377")
                     est_md = gr.Markdown()
@@ -2231,7 +2616,7 @@ def build_ui():
                                       file_count="multiple")
                     btn_open_out = gr.Button("📂 Abrir carpeta de videos")
             adv_inputs = [res, fps, rep, grid, mp, align, version, ecc, quiet, parity, interleave, crf, preset, codec,
-                          max_min, workers]
+                          max_min, workers, compress]
 
         with gr.Tab("📥 Decodificar desde Video/Cámara"):
             with gr.Row():

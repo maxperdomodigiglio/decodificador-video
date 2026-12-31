@@ -156,6 +156,62 @@
     return { part: part + 1, t: ((f - part * fpp) * meta.rep) / meta.fps };
   }
 
+  // ---------------- lector rápido (misma geometría que app.py) ----------------
+  function fitVersion(W, H, cols, rows, mp) {
+    const m = Math.floor(Math.min(Math.floor(W / cols), Math.floor(H / rows)) / mp) - 8;
+    return Math.min(40, Math.floor((m - 17) / 4));
+  }
+  /** Con los metadatos: resolución original, puntos por lado y posición de cada QR. null si no se sabe. */
+  function fastLayout(meta) {
+    if (!meta || !meta.grid || !meta.mp || !meta.ver) return null;
+    const [cols, rows] = meta.grid, mp = meta.mp, n = 17 + 4 * meta.ver, size = n * mp;
+    let W = meta.W, H = meta.H, st = meta.st || 8;
+    if (!W) {        // videos de versiones anteriores: la resolución se deduce de la versión del QR
+      const r = [[1920, 1080], [2560, 1440], [3840, 2160]].find(([w, h]) => fitVersion(w, h, cols, rows, mp) === meta.ver);
+      if (!r) return null;
+      [W, H] = r;
+    }
+    const cw = Math.floor(W / cols), ch = Math.floor(H / rows), cells = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const x = c * cw + Math.floor((cw - size) / 2), y = r * ch + Math.floor((ch - size) / 2);
+      cells.push([x - (x % st), y - (y % st)]);
+    }
+    return { W, H, mp, n, cells };
+  }
+  /** Lee los puntos de un QR (1 = negro) mirando el centro de cada módulo, a cualquier resolución.
+   *  im: {data, w, h, stride (bytes por fila), px (bytes por píxel), off} */
+  function sampleCell(im, lay, c) {
+    const n = lay.n, sx = im.w / lay.W, sy = im.h / lay.H, [x0, y0] = lay.cells[c];
+    const k = Math.max(1, Math.min(4, Math.round((lay.mp * sx) / 2)));      // k×k muestras por módulo
+    const xs = new Int32Array(n * k), ys = new Int32Array(n * k);
+    for (let i = 0; i < n; i++) for (let j = 0; j < k; j++) {
+      const f = lay.mp * (i + 0.25 + (0.5 * (j + 0.5)) / k);
+      xs[i * k + j] = Math.min(im.w - 1, Math.floor((x0 + f) * sx)) * im.px + im.off;
+      ys[i * k + j] = Math.min(im.h - 1, Math.floor((y0 + f) * sy)) * im.stride;
+    }
+    const out = new Uint8Array(n * n), d = im.data, lim = 127 * k * k;
+    for (let r = 0; r < n; r++) for (let q = 0; q < n; q++) {
+      let s = 0;
+      for (let a = 0; a < k; a++) { const y = ys[r * k + a]; for (let b = 0; b < k; b++) s += d[y + xs[q * k + b]]; }
+      out[r * n + q] = s > lim ? 0 : 1;
+    }
+    return out;
+  }
+  /** Puntos de un QR → bloque ya validado (o null). */
+  async function readBits(ZX, bits, n) {
+    const S = 2, w = (n + 8) * S, px = new Uint32Array(w * w).fill(0xffffffff);
+    for (let r = 0; r < n; r++) for (let q = 0; q < n; q++) if (bits[r * n + q]) {
+      const o = (r + 4) * S * w + (q + 4) * S;
+      px[o] = px[o + 1] = px[o + w] = px[o + w + 1] = 0xff000000;
+    }
+    try {
+      const res = await ZX.readBarcodes(new ImageData(new Uint8ClampedArray(px.buffer), w, w),
+        { formats: ["QRCode"], isPure: true, tryHarder: false, tryRotate: false, tryInvert: false, tryDownscale: false,
+          maxNumberOfSymbols: 1 });
+      return res.length && res[0].isValid ? await parseQR(res[0].text) : null;
+    } catch (e) { return null; }
+  }
+
   // ---------------- utilidades ----------------
   function formatRanges(idx) {   // idx ordenado
     const out = [];
@@ -183,5 +239,5 @@
   }
 
   g.DV = { b45decode, hex, chunkHash, parseQR, MUL, INV, RS_C, RS_KMAX, RS_MMAX, gfMatInv,
-           rsGroupCount, rsGroupShape, rsGroupOf, blockLocation, formatRanges, humanBytes, humanTime };
+           rsGroupCount, rsGroupShape, rsGroupOf, blockLocation, fastLayout, sampleCell, readBits, formatRanges, humanBytes, humanTime };
 })(typeof self !== "undefined" ? self : globalThis);

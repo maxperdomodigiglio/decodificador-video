@@ -11,6 +11,8 @@ recibidos/*
 sesiones/*
 !sesiones/.gitkeep
 
+tmp/
+
 # Varios
 .DS_Store
 Thumbs.db
